@@ -1,0 +1,16 @@
+[package]
+name = "sapience-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sapience-model = { path = "../sapience-model" }
+sapience-protocol = { path = "../sapience-protocol" }
+sapience-tools = { path = "../sapience-tools" }
+tokio.workspace = true
+tokio-stream.workspace = true
