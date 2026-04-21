@@ -87,6 +87,10 @@ crates/
 - `sapience-runtime`: session and turn orchestration
 - `sapience-cli`: local command-line host
 
+## Design notes
+
+- [Turn loop MVP design](docs/turn-loop-mvp-design.md)
+
 ## Project quality gates
 
 - Formatting is enforced with `cargo fmt`
