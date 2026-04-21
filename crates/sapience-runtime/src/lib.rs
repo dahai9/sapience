@@ -1,19 +1,22 @@
 //! Runtime orchestration for sapience turns.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::Result;
-use sapience_model::{ModelClient, ModelEvent, ModelRequest};
-use sapience_protocol::{SessionId, TurnEvent, UserInput};
-use sapience_tools::ToolRegistry;
+use anyhow::{Result, anyhow};
+use sapience_model::{ModelClient, ModelEvent, ModelMessage, ModelRequest, ModelToolSpec};
+use sapience_protocol::{SessionId, ToolCall, ToolCallId, ToolCallResult, TurnEvent, TurnId, UserInput};
+use sapience_tools::{ToolContext, ToolRegistry};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 /// Coordinates model execution and tool access for a single local runtime.
 pub struct Runtime<M> {
-    model_client: M,
-    tool_registry: ToolRegistry,
+    model_client: Arc<M>,
+    tool_registry: Arc<ToolRegistry>,
     workspace_root: PathBuf,
+    next_turn_ordinal: AtomicU64,
 }
 
 impl<M> Runtime<M>
@@ -22,58 +25,441 @@ where
 {
     /// Creates a runtime instance rooted in a specific workspace.
     #[must_use]
-    pub const fn new(
-        model_client: M,
-        tool_registry: ToolRegistry,
-        workspace_root: PathBuf,
-    ) -> Self {
+    pub fn new(model_client: M, tool_registry: ToolRegistry, workspace_root: PathBuf) -> Self {
         Self {
-            model_client,
-            tool_registry,
+            model_client: Arc::new(model_client),
+            tool_registry: Arc::new(tool_registry),
             workspace_root,
+            next_turn_ordinal: AtomicU64::new(1),
         }
     }
 
     /// Runs a single turn and returns a stream of runtime events.
-    pub async fn run_turn(
+    pub fn run_turn(
         &self,
         session_id: SessionId,
         input: UserInput,
     ) -> Result<ReceiverStream<TurnEvent>> {
-        let request = ModelRequest {
-            input: input.clone(),
-        };
-        let model_events = self.model_client.stream(request).await?;
-        let (sender, receiver) = mpsc::channel(16);
+        let turn_id = TurnId(format!(
+            "turn-{}",
+            self.next_turn_ordinal.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (sender, receiver) = mpsc::channel(32);
+        let active_turn = ActiveTurn::new(
+            Arc::clone(&self.model_client),
+            Arc::clone(&self.tool_registry),
+            self.workspace_root.clone(),
+            session_id,
+            turn_id,
+            input,
+            sender,
+        );
 
-        sender
-            .send(TurnEvent::TurnStarted {
-                session_id: session_id.clone(),
+        tokio::spawn(async move {
+            let _ = active_turn.run().await;
+        });
+
+        Ok(ReceiverStream::new(receiver))
+    }
+}
+
+struct ActiveTurn<M> {
+    model_client: Arc<M>,
+    tool_registry: Arc<ToolRegistry>,
+    workspace_root: PathBuf,
+    session_id: SessionId,
+    turn_id: TurnId,
+    input: UserInput,
+    messages: Vec<ModelMessage>,
+    available_tools: Vec<ModelToolSpec>,
+    next_call_ordinal: u64,
+    event_sender: mpsc::Sender<TurnEvent>,
+}
+
+impl<M> ActiveTurn<M>
+where
+    M: ModelClient + Send + Sync + 'static,
+{
+    fn new(
+        model_client: Arc<M>,
+        tool_registry: Arc<ToolRegistry>,
+        workspace_root: PathBuf,
+        session_id: SessionId,
+        turn_id: TurnId,
+        input: UserInput,
+        event_sender: mpsc::Sender<TurnEvent>,
+    ) -> Self {
+        let messages = vec![ModelMessage::User(input.prompt.clone())];
+        let available_tools = tool_registry
+            .specs()
+            .into_iter()
+            .map(|spec| ModelToolSpec {
+                name: spec.name.to_owned(),
+                description: spec.description.to_owned(),
             })
+            .collect();
+
+        Self {
+            model_client,
+            tool_registry,
+            workspace_root,
+            session_id,
+            turn_id,
+            input,
+            messages,
+            available_tools,
+            next_call_ordinal: 1,
+            event_sender,
+        }
+    }
+
+    async fn run(mut self) -> Result<()> {
+        self.send_event(TurnEvent::TurnStarted {
+            session_id: self.session_id.clone(),
+            turn_id: self.turn_id.clone(),
+            input: self.input.clone(),
+        })
+        .await?;
+
+        loop {
+            let request = ModelRequest {
+                messages: self.messages.clone(),
+                available_tools: self.available_tools.clone(),
+            };
+            let mut model_stream = self.model_client.stream(request).await?;
+            let mut saw_terminal_event = false;
+
+            while let Some(model_event) = model_stream.next().await {
+                match model_event {
+                    ModelEvent::MessageDelta(delta) => {
+                        self.send_event(TurnEvent::MessageDelta {
+                            turn_id: self.turn_id.clone(),
+                            delta,
+                        })
+                        .await?;
+                    }
+                    ModelEvent::ToolCallRequested(call) => {
+                        saw_terminal_event = true;
+                        self.handle_tool_call(call).await?;
+                        break;
+                    }
+                    ModelEvent::Completed(output) => {
+                        self.send_event(TurnEvent::TurnCompleted {
+                            turn_id: self.turn_id.clone(),
+                            output,
+                        })
+                        .await?;
+                        return Ok(());
+                    }
+                    ModelEvent::Failed(message) => {
+                        self.send_event(TurnEvent::TurnFailed {
+                            turn_id: self.turn_id.clone(),
+                            message,
+                        })
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            }
+
+            if !saw_terminal_event {
+                self.send_event(TurnEvent::TurnFailed {
+                    turn_id: self.turn_id.clone(),
+                    message: "model stream ended without a terminal event".to_owned(),
+                })
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    async fn handle_tool_call(&mut self, call: ToolCall) -> Result<()> {
+        let call = ToolCall {
+            id: ToolCallId(format!("call-{}", self.next_call_ordinal)),
+            tool_name: call.tool_name,
+            input: call.input,
+        };
+        self.next_call_ordinal += 1;
+
+        self.send_event(TurnEvent::ToolCallRequested {
+            turn_id: self.turn_id.clone(),
+            call: call.clone(),
+        })
+        .await?;
+        self.send_event(TurnEvent::ToolCallStarted {
+            turn_id: self.turn_id.clone(),
+            call: call.clone(),
+        })
+        .await?;
+
+        let tool_result = match self
+            .tool_registry
+            .invoke(
+                &call.tool_name,
+                ToolContext {
+                    workspace_root: self.workspace_root.clone(),
+                },
+                call.input.clone(),
+            )
             .await
-            .expect("turn channel should be open while streaming");
+        {
+            Ok(result) => result,
+            Err(error) => {
+                self.send_event(TurnEvent::TurnFailed {
+                    turn_id: self.turn_id.clone(),
+                    message: error.to_string(),
+                })
+                .await?;
+                return Ok(());
+            }
+        };
 
-        let _tool_names = self.tool_registry.tool_names();
-        let _workspace_root = self.workspace_root.clone();
+        let result = ToolCallResult {
+            tool_call_id: call.id.clone(),
+            tool_name: call.tool_name.clone(),
+            success: tool_result.success,
+            output_text: tool_result.output_text,
+            metadata: tool_result.metadata,
+        };
 
-        for model_event in model_events {
-            match model_event {
-                ModelEvent::MessageDelta(delta) => {
-                    sender
-                        .send(TurnEvent::MessageDelta { delta })
-                        .await
-                        .expect("turn channel should be open while streaming");
-                }
-                ModelEvent::Completed(output) => {
-                    sender
-                        .send(TurnEvent::TurnCompleted { output })
-                        .await
-                        .expect("turn channel should be open while streaming");
-                }
+        self.send_event(TurnEvent::ToolCallFinished {
+            turn_id: self.turn_id.clone(),
+            result: result.clone(),
+        })
+        .await?;
+        self.messages.push(ModelMessage::ToolResult(result));
+
+        Ok(())
+    }
+
+    async fn send_event(&self, event: TurnEvent) -> Result<()> {
+        self.event_sender
+            .send(event)
+            .await
+            .map_err(|error| anyhow!("failed to deliver turn event: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::sync::Mutex;
+
+    use anyhow::{Result, anyhow};
+    use async_trait::async_trait;
+    use sapience_model::{ModelClient, ModelEvent, ModelMessage, ModelRequest};
+    use sapience_protocol::{SessionId, ToolCall, ToolCallId, TurnEvent, UserInput};
+    use sapience_tools::{ReadFileTool, ToolRegistry};
+    use tempfile::tempdir;
+    use tokio::sync::mpsc;
+    use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+
+    use crate::Runtime;
+
+    #[derive(Debug)]
+    struct ScriptedModelClient {
+        streams: Mutex<VecDeque<Vec<ModelEvent>>>,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    impl ScriptedModelClient {
+        fn new(streams: Vec<Vec<ModelEvent>>) -> Self {
+            Self {
+                streams: Mutex::new(VecDeque::from(streams)),
+                requests: Mutex::new(Vec::new()),
             }
         }
 
-        drop(sender);
-        Ok(ReceiverStream::new(receiver))
+        fn requests(&self) -> Vec<ModelRequest> {
+            self.requests
+                .lock()
+                .expect("requests lock should be available")
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl ModelClient for ScriptedModelClient {
+        async fn stream(&self, request: ModelRequest) -> Result<ReceiverStream<ModelEvent>> {
+            self.requests
+                .lock()
+                .expect("requests lock should be available")
+                .push(request);
+
+            let events = self
+                .streams
+                .lock()
+                .expect("streams lock should be available")
+                .pop_front()
+                .ok_or_else(|| anyhow!("no more scripted model streams"))?;
+            let (sender, receiver) = mpsc::channel(8);
+            for event in events {
+                sender
+                    .send(event)
+                    .await
+                    .expect("model event receiver should stay open");
+            }
+            drop(sender);
+
+            Ok(ReceiverStream::new(receiver))
+        }
+    }
+
+    async fn collect_events(runtime: &Runtime<ScriptedModelClient>) -> Vec<TurnEvent> {
+        let mut stream = runtime
+            .run_turn(
+                SessionId("local-session".to_owned()),
+                UserInput {
+                    prompt: "inspect project".to_owned(),
+                },
+            )
+            .expect("turn should start");
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn runtime_streams_message_only_turns() {
+        let runtime = Runtime::new(
+            ScriptedModelClient::new(vec![vec![
+                ModelEvent::MessageDelta("thinking".to_owned()),
+                ModelEvent::Completed("done".to_owned()),
+            ]]),
+            ToolRegistry::new(),
+            std::env::current_dir().expect("cwd should exist"),
+        );
+
+        let events = collect_events(&runtime).await;
+
+        assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
+        assert_eq!(
+            events[1],
+            TurnEvent::MessageDelta {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                delta: "thinking".to_owned(),
+            }
+        );
+        assert_eq!(
+            events[2],
+            TurnEvent::TurnCompleted {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                output: "done".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_handles_single_tool_turns() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        fs::write(tempdir.path().join("notes.txt"), "hello\nworld\n").expect("fixture should be written");
+        let model = ScriptedModelClient::new(vec![
+            vec![ModelEvent::ToolCallRequested(ToolCall {
+                id: ToolCallId("ignored".to_owned()),
+                tool_name: "read_file".to_owned(),
+                input: serde_json::json!({ "path": "notes.txt" }),
+            })],
+            vec![ModelEvent::Completed("summarized".to_owned())],
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(ReadFileTool);
+        let runtime = Runtime::new(model, tools, tempdir.path().to_path_buf());
+
+        let events = collect_events(&runtime).await;
+
+        assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
+        assert_eq!(
+            events[1],
+            TurnEvent::ToolCallRequested {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                call: ToolCall {
+                    id: ToolCallId("call-1".to_owned()),
+                    tool_name: "read_file".to_owned(),
+                    input: serde_json::json!({ "path": "notes.txt" }),
+                },
+            }
+        );
+        assert!(matches!(events[2], TurnEvent::ToolCallStarted { .. }));
+        assert!(matches!(events[3], TurnEvent::ToolCallFinished { .. }));
+        assert_eq!(
+            events[4],
+            TurnEvent::TurnCompleted {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                output: "summarized".to_owned(),
+            }
+        );
+
+        let requests = runtime.model_client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(
+            requests[0].messages.as_slice(),
+            [ModelMessage::User(prompt)] if prompt == "inspect project"
+        ));
+        assert!(matches!(
+            requests[1].messages.as_slice(),
+            [ModelMessage::User(_), ModelMessage::ToolResult(result)]
+                if result.tool_name == "read_file"
+                    && result.tool_call_id.0 == "call-1"
+                    && result.output_text == "1: hello\n2: world"
+        ));
+    }
+
+    #[tokio::test]
+    async fn runtime_fails_when_tool_invocation_errors() {
+        let model = ScriptedModelClient::new(vec![vec![ModelEvent::ToolCallRequested(ToolCall {
+            id: ToolCallId("ignored".to_owned()),
+            tool_name: "missing_tool".to_owned(),
+            input: serde_json::json!({}),
+        })]]);
+        let runtime = Runtime::new(
+            model,
+            ToolRegistry::new(),
+            std::env::current_dir().expect("cwd should exist"),
+        );
+
+        let events = collect_events(&runtime).await;
+
+        assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
+        assert!(matches!(events[1], TurnEvent::ToolCallRequested { .. }));
+        assert!(matches!(events[2], TurnEvent::ToolCallStarted { .. }));
+        assert_eq!(
+            events[3],
+            TurnEvent::TurnFailed {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                message: "unknown tool: missing_tool".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_fails_on_malformed_model_streams() {
+        let runtime = Runtime::new(
+            ScriptedModelClient::new(vec![vec![ModelEvent::MessageDelta(
+                "partial".to_owned(),
+            )]]),
+            ToolRegistry::new(),
+            std::env::current_dir().expect("cwd should exist"),
+        );
+
+        let events = collect_events(&runtime).await;
+
+        assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
+        assert_eq!(
+            events[1],
+            TurnEvent::MessageDelta {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                delta: "partial".to_owned(),
+            }
+        );
+        assert_eq!(
+            events[2],
+            TurnEvent::TurnFailed {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                message: "model stream ended without a terminal event".to_owned(),
+            }
+        );
     }
 }

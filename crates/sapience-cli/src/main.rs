@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use sapience_model::EchoModelClient;
 use sapience_protocol::{SessionId, TurnEvent, UserInput};
 use sapience_runtime::Runtime;
-use sapience_tools::ToolRegistry;
+use sapience_tools::{ListFilesTool, ReadFileTool, SearchTextTool, ToolRegistry};
 use tokio_stream::StreamExt;
 
 #[tokio::main]
@@ -17,21 +17,47 @@ async fn main() -> Result<()> {
     }
 
     let workspace_root = env::current_dir()?;
-    let runtime = Runtime::new(EchoModelClient, ToolRegistry::new(), workspace_root);
+    let mut tool_registry = ToolRegistry::new();
+    tool_registry.register(ListFilesTool);
+    tool_registry.register(ReadFileTool);
+    tool_registry.register(SearchTextTool);
+    let runtime = Runtime::new(EchoModelClient, tool_registry, workspace_root);
     let mut events = runtime
         .run_turn(SessionId("local-session".to_owned()), UserInput { prompt })
-        .await?;
+        ?;
 
     while let Some(event) = events.next().await {
         match event {
-            TurnEvent::TurnStarted { session_id } => {
-                println!("turn started: {}", session_id.0);
+            TurnEvent::TurnStarted {
+                session_id,
+                turn_id,
+                input,
+            } => {
+                println!(
+                    "turn started: session={} turn={} prompt={}",
+                    session_id.0, turn_id.0, input.prompt
+                );
             }
-            TurnEvent::MessageDelta { delta } => {
-                println!("delta: {delta}");
+            TurnEvent::MessageDelta { turn_id, delta } => {
+                println!("delta [{}]: {delta}", turn_id.0);
             }
-            TurnEvent::TurnCompleted { output } => {
-                println!("completed: {output}");
+            TurnEvent::ToolCallRequested { turn_id, call } => {
+                println!("tool requested [{}]: {} {}", turn_id.0, call.id.0, call.tool_name);
+            }
+            TurnEvent::ToolCallStarted { turn_id, call } => {
+                println!("tool started [{}]: {} {}", turn_id.0, call.id.0, call.tool_name);
+            }
+            TurnEvent::ToolCallFinished { turn_id, result } => {
+                println!(
+                    "tool finished [{}]: {} {} success={}",
+                    turn_id.0, result.tool_call_id.0, result.tool_name, result.success
+                );
+            }
+            TurnEvent::TurnCompleted { turn_id, output } => {
+                println!("completed [{}]: {output}", turn_id.0);
+            }
+            TurnEvent::TurnFailed { turn_id, message } => {
+                println!("failed [{}]: {message}", turn_id.0);
             }
         }
     }
