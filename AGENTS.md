@@ -1,0 +1,63 @@
+# Repository Guidelines
+
+## Project Structure & Module Organization
+
+This repository is a Rust workspace for the `sapience` coding agent.
+
+- `crates/sapience-protocol`: shared runtime types such as session IDs, user input, and turn events.
+- `crates/sapience-model`: model client abstractions and bootstrap model implementations.
+- `crates/sapience-tools`: tool traits, specs, registry, and tool execution boundaries.
+- `crates/sapience-runtime`: turn orchestration and runtime coordination.
+- `crates/sapience-cli`: local CLI host for running the agent.
+- `.cargo/config.toml`: local Cargo configuration.
+- `flake.nix`: optional NixOS development shell.
+
+Keep crate boundaries intentional. Shared types belong in `sapience-protocol`; orchestration logic belongs in `sapience-runtime`.
+
+## Build, Test, and Development Commands
+
+Use `just` as the primary command entrypoint:
+
+- `just fmt`: format all Rust code with `cargo fmt --all`.
+- `just check`: run `cargo check --workspace --all-targets`.
+- `just clippy`: run Clippy with `-D warnings`.
+- `just test`: run `cargo test --workspace`.
+- `just deny`: run dependency and license checks with `cargo deny check`.
+- `just ci`: run the full local verification pipeline.
+- `just run -- "describe the task"`: start the CLI crate.
+
+On NixOS, prefer `nix develop` first so `just`, `cargo-deny`, `clippy`, and `rustfmt` are always available.
+
+## Coding Style & Naming Conventions
+
+- Follow the latest stable Rust toolchain from `rust-toolchain.toml`.
+- Use `cargo fmt` and do not hand-format around rustfmt.
+- Keep Clippy clean; warnings are treated as failures.
+- Use snake_case for functions and modules, PascalCase for types, and kebab-case for crate names.
+- Keep modules focused. Add new crates or modules instead of growing one file into a catch-all.
+
+## Testing Guidelines
+
+Prefer test-driven development for new behavior and bug fixes:
+
+- Write or update a failing test first.
+- Make the smallest code change that turns the test green.
+- Refactor only after the test passes and keep the behavior covered.
+
+Add unit tests close to the code they validate. Prefer whole-object assertions over field-by-field checks when practical, and use `pretty_assertions::assert_eq` when clearer diffs help.
+
+Run tests in layers:
+
+- Start with the crate you changed, for example `cargo test -p sapience-runtime`.
+- Run `just test` when a change touches shared crates or cross-crate behavior.
+- Run `just ci` before opening a PR or merging larger changes.
+
+Avoid mutating global process environment in tests when you can pass dependencies explicitly. Be patient with Rust builds and test runs; a slow compile is normal and not a reason to interrupt the command.
+
+## Commit & Pull Request Guidelines
+
+Write concise, imperative commit messages, for example `Add tool registry bootstrap`. Keep each commit scoped to one logical change. PRs should explain the user-visible goal, list verification steps, and note any follow-up work or known gaps.
+
+## Environment & Configuration Notes
+
+Do not assume tools are globally installed. Document any new dependency in `README.md`, `justfile`, and `flake.nix` if it should be part of the standard workflow.
