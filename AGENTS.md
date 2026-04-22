@@ -56,7 +56,7 @@ Avoid mutating global process environment in tests when you can pass dependencie
 
 ## Commit & Pull Request Guidelines
 
-Write concise, imperative commit messages, for example `Add tool registry bootstrap`. Keep each commit scoped to one logical change. PRs should explain the user-visible goal, list verification steps, and note any follow-up work or known gaps.
+Write concise, imperative commit messages, for example `Add tool registry bootstrap`. Keep each commit atomic and scoped to one logical change. If a task spans distinct change types, split them into separate commits when each piece can stand on its own, for example docs vs. code. PRs should explain the user-visible goal, list verification steps, and note any follow-up work or known gaps.
 
 ## Environment & Configuration Notes
 
