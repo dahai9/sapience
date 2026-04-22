@@ -13,6 +13,13 @@ use sapience_tools::{ToolContext, ToolRegistry};
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
+const DEFAULT_SYSTEM_PROMPT: &str = concat!(
+    "You are sapience, a local coding agent operating on a single workspace. ",
+    "Use the available tools to inspect the repository when needed. ",
+    "Avoid repeating the same tool call with identical arguments unless new information requires it. ",
+    "Once you have enough information, stop using tools and reply with a concise final answer for the user."
+);
+
 /// Coordinates model execution and tool access for a single local runtime.
 pub struct Runtime<M> {
     model_client: Arc<M>,
@@ -47,7 +54,7 @@ where
             self.next_turn_ordinal.fetch_add(1, Ordering::Relaxed)
         ));
         let (sender, receiver) = mpsc::channel(32);
-        let active_turn = ActiveTurn::new(
+        let mut active_turn = ActiveTurn::new(
             Arc::clone(&self.model_client),
             Arc::clone(&self.tool_registry),
             self.workspace_root.clone(),
@@ -58,7 +65,11 @@ where
         );
 
         tokio::spawn(async move {
-            let _ = active_turn.run().await;
+            if let Err(error) = active_turn.run().await {
+                let _ = active_turn
+                    .send_turn_failed(format!("runtime error: {error}"))
+                    .await;
+            }
         });
 
         Ok(ReceiverStream::new(receiver))
@@ -91,7 +102,10 @@ where
         input: UserInput,
         event_sender: mpsc::Sender<TurnEvent>,
     ) -> Self {
-        let messages = vec![ModelMessage::User(input.prompt.clone())];
+        let messages = vec![
+            ModelMessage::System(DEFAULT_SYSTEM_PROMPT.to_owned()),
+            ModelMessage::User(input.prompt.clone()),
+        ];
         let available_tools = tool_registry
             .specs()
             .into_iter()
@@ -116,7 +130,7 @@ where
         }
     }
 
-    async fn run(mut self) -> Result<()> {
+    async fn run(&mut self) -> Result<()> {
         self.send_event(TurnEvent::TurnStarted {
             session_id: self.session_id.clone(),
             turn_id: self.turn_id.clone(),
@@ -241,6 +255,14 @@ where
         Ok(())
     }
 
+    async fn send_turn_failed(&self, message: String) -> Result<()> {
+        self.send_event(TurnEvent::TurnFailed {
+            turn_id: self.turn_id.clone(),
+            message,
+        })
+        .await
+    }
+
     async fn send_event(&self, event: TurnEvent) -> Result<()> {
         self.event_sender
             .send(event)
@@ -315,7 +337,10 @@ mod tests {
         }
     }
 
-    async fn collect_events(runtime: &Runtime<ScriptedModelClient>) -> Vec<TurnEvent> {
+    async fn collect_events<M>(runtime: &Runtime<M>) -> Vec<TurnEvent>
+    where
+        M: ModelClient + Send + Sync + 'static,
+    {
         let mut stream = runtime
             .run_turn(
                 SessionId("local-session".to_owned()),
@@ -406,11 +431,11 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert!(matches!(
             requests[0].messages.as_slice(),
-            [ModelMessage::User(prompt)] if prompt == "inspect project"
+            [ModelMessage::System(_), ModelMessage::User(prompt)] if prompt == "inspect project"
         ));
         assert!(matches!(
             requests[1].messages.as_slice(),
-            [ModelMessage::User(_), ModelMessage::ToolResult(result)]
+            [ModelMessage::System(_), ModelMessage::User(_), ModelMessage::ToolResult(result)]
                 if result.tool_name == "read_file"
                     && result.tool_call_id.0 == "call_openai_1"
                     && result.output_text == "1: hello\n2: world"
@@ -467,6 +492,72 @@ mod tests {
             TurnEvent::TurnFailed {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 message: "model stream ended without a terminal event".to_owned(),
+            }
+        );
+    }
+
+    #[derive(Debug)]
+    struct FailingSecondStreamModelClient {
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    #[async_trait]
+    impl ModelClient for FailingSecondStreamModelClient {
+        async fn stream(&self, request: ModelRequest) -> Result<ReceiverStream<ModelEvent>> {
+            let request_count = {
+                let mut requests = self
+                    .requests
+                    .lock()
+                    .expect("requests lock should be available");
+                requests.push(request);
+                requests.len()
+            };
+
+            if request_count == 1 {
+                let (sender, receiver) = mpsc::channel(8);
+                sender
+                    .send(ModelEvent::ToolCallRequested(ToolCall {
+                        id: ToolCallId("call_openai_1".to_owned()),
+                        tool_name: "read_file".to_owned(),
+                        input: serde_json::json!({ "path": "notes.txt" }),
+                    }))
+                    .await
+                    .expect("model event receiver should stay open");
+                drop(sender);
+                Ok(ReceiverStream::new(receiver))
+            } else {
+                Err(anyhow!("simulated provider failure"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_reports_internal_model_errors() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        fs::write(tempdir.path().join("notes.txt"), "hello\nworld\n")
+            .expect("fixture should be written");
+
+        let mut tools = ToolRegistry::new();
+        tools.register(ReadFileTool);
+        let runtime = Runtime::new(
+            FailingSecondStreamModelClient {
+                requests: Mutex::new(Vec::new()),
+            },
+            tools,
+            tempdir.path().to_path_buf(),
+        );
+
+        let events = collect_events(&runtime).await;
+
+        assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
+        assert!(matches!(events[1], TurnEvent::ToolCallRequested { .. }));
+        assert!(matches!(events[2], TurnEvent::ToolCallStarted { .. }));
+        assert!(matches!(events[3], TurnEvent::ToolCallFinished { .. }));
+        assert_eq!(
+            events[4],
+            TurnEvent::TurnFailed {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                message: "runtime error: simulated provider failure".to_owned(),
             }
         );
     }

@@ -3,13 +3,18 @@
 use std::collections::HashMap;
 use std::env;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use reqwest::StatusCode;
 use sapience_protocol::{ToolCall, ToolCallId, ToolCallResult};
 use serde::Deserialize;
 use tokio::sync::mpsc;
+use tokio::time::sleep;
 use tokio_stream::wrappers::ReceiverStream;
+
+const OPENAI_RETRY_DELAYS_SECS: [u64; 5] = [2, 4, 8, 16, 32];
 
 /// A request sent to the model layer for a single turn iteration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -253,29 +258,75 @@ impl OpenAiModelClient {
             "parallel_tool_calls": false,
         }))
     }
+
+    async fn execute_request_once(
+        &self,
+        body: &serde_json::Value,
+    ) -> std::result::Result<String, OpenAiRequestError> {
+        let response = self
+            .http_client
+            .post(self.endpoint_url())
+            .bearer_auth(&self.config.api_key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| {
+                OpenAiRequestError::new(
+                    format!("failed to call OpenAI Responses API: {error}"),
+                    is_retryable_request_error(&error),
+                )
+            })?;
+
+        let status = response.status();
+        let body_text = response.text().await.map_err(|error| {
+            OpenAiRequestError::new(
+                format!("failed to read OpenAI Responses API body: {error}"),
+                error.is_timeout() || error.is_body(),
+            )
+        })?;
+
+        if !status.is_success() {
+            return Err(OpenAiRequestError::new(
+                format!("OpenAI Responses API returned {status}: {body_text}"),
+                is_retryable_status(status),
+            ));
+        }
+
+        Ok(body_text)
+    }
+
+    async fn execute_request_with_retry(&self, body: &serde_json::Value) -> Result<String> {
+        let mut attempt_count: usize = 0;
+
+        loop {
+            attempt_count += 1;
+
+            match self.execute_request_once(body).await {
+                Ok(body_text) => return Ok(body_text),
+                Err(error) => {
+                    let Some(delay_secs) = OPENAI_RETRY_DELAYS_SECS
+                        .get(attempt_count.saturating_sub(1))
+                        .copied()
+                    else {
+                        return Err(error.into_anyhow(attempt_count));
+                    };
+
+                    if !error.retryable {
+                        return Err(error.into_anyhow(attempt_count));
+                    }
+
+                    sleep(Duration::from_secs(delay_secs)).await;
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl ModelClient for OpenAiModelClient {
     async fn stream(&self, request: ModelRequest) -> Result<ReceiverStream<ModelEvent>> {
         let body = self.build_request_body(request)?;
-        let response = self
-            .http_client
-            .post(self.endpoint_url())
-            .bearer_auth(&self.config.api_key)
-            .json(&body)
-            .send()
-            .await
-            .context("failed to call OpenAI Responses API")?;
-
-        let status = response.status();
-        let body_text = response
-            .text()
-            .await
-            .context("failed to read OpenAI Responses API body")?;
-        if !status.is_success() {
-            bail!("OpenAI Responses API returned {status}: {body_text}");
-        }
+        let body_text = self.execute_request_with_retry(&body).await?;
 
         let response: OpenAiResponse = serde_json::from_str(&body_text)
             .context("failed to parse OpenAI Responses API body")?;
@@ -297,6 +348,42 @@ impl ModelClient for OpenAiModelClient {
 
         Ok(ReceiverStream::new(receiver))
     }
+}
+
+#[derive(Debug)]
+struct OpenAiRequestError {
+    message: String,
+    retryable: bool,
+}
+
+impl OpenAiRequestError {
+    const fn new(message: String, retryable: bool) -> Self {
+        Self { message, retryable }
+    }
+
+    fn into_anyhow(self, attempt_count: usize) -> anyhow::Error {
+        if self.retryable && attempt_count > 1 {
+            anyhow!("{} after {attempt_count} attempts", self.message)
+        } else {
+            anyhow!(self.message)
+        }
+    }
+}
+
+const fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn is_retryable_request_error(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_body()
 }
 
 fn model_message_to_openai_input(message: ModelMessage) -> serde_json::Value {
@@ -419,8 +506,10 @@ enum OpenAiMessageContent {
 mod tests {
     use super::{
         ModelEvent, ModelMessage, ModelRequest, ModelToolSpec, OpenAiConfig, OpenAiModelClient,
-        OpenAiResponse, model_message_to_openai_input, response_to_model_events,
+        OpenAiRequestError, OpenAiResponse, is_retryable_status, model_message_to_openai_input,
+        response_to_model_events,
     };
+    use reqwest::StatusCode;
     use sapience_protocol::{ToolCallId, ToolCallResult};
 
     #[test]
@@ -574,5 +663,31 @@ mod tests {
         assert_eq!(input["type"], "function_call_output");
         assert_eq!(input["call_id"], "call_999");
         assert_eq!(input["output"], "src/lib.rs:1:mod runtime;");
+    }
+
+    #[test]
+    fn retryable_statuses_match_transient_failures() {
+        assert!(is_retryable_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_retryable_status(StatusCode::GATEWAY_TIMEOUT));
+        assert!(!is_retryable_status(StatusCode::BAD_REQUEST));
+        assert!(!is_retryable_status(StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn retryable_errors_report_attempt_count_when_exhausted() {
+        let error = OpenAiRequestError::new(
+            "OpenAI Responses API returned 504 Gateway Timeout".to_owned(),
+            true,
+        )
+        .into_anyhow(6);
+
+        assert_eq!(
+            error.to_string(),
+            "OpenAI Responses API returned 504 Gateway Timeout after 6 attempts"
+        );
     }
 }

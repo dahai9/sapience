@@ -15,7 +15,7 @@ use crate::config::{AppConfig, ModelProvider};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let prompt = env::args().nth(1).unwrap_or_default();
+    let prompt = prompt_from_args(env::args().skip(1));
     if prompt.trim().is_empty() {
         bail!("usage: cargo run -p sapience-cli -- \"describe the task\"");
     }
@@ -54,8 +54,8 @@ async fn main() -> Result<()> {
             }
             TurnEvent::ToolCallRequested { turn_id, call } => {
                 println!(
-                    "tool requested [{}]: {} {}",
-                    turn_id.0, call.id.0, call.tool_name
+                    "tool requested [{}]: {} {} input={}",
+                    turn_id.0, call.id.0, call.tool_name, call.input
                 );
             }
             TurnEvent::ToolCallStarted { turn_id, call } => {
@@ -80,4 +80,24 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn prompt_from_args(args: impl IntoIterator<Item = String>) -> String {
+    args.into_iter().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prompt_from_args;
+
+    #[test]
+    fn prompt_from_args_joins_all_cli_words() {
+        let prompt = prompt_from_args(
+            ["explore", "the", "workspace,tell", "me", "the", "spec"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+
+        assert_eq!(prompt, "explore the workspace,tell me the spec");
+    }
 }
