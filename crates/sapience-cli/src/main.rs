@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use sapience_model::{ModelClient, OpenAiModelClient};
 use sapience_protocol::{SessionId, TurnEvent, UserInput};
 use sapience_runtime::Runtime;
-use sapience_tools::{ListFilesTool, ReadFileTool, SearchTextTool, ToolRegistry};
+use sapience_tools::{ListFilesTool, ToolRegistry, register_swe_read_tools};
 use tokio_stream::StreamExt;
 
 mod config;
@@ -24,8 +24,7 @@ async fn main() -> Result<()> {
     let config = AppConfig::load()?;
     let mut tool_registry = ToolRegistry::new();
     tool_registry.register(ListFilesTool);
-    tool_registry.register(ReadFileTool);
-    tool_registry.register(SearchTextTool);
+    register_swe_read_tools(&mut tool_registry);
     let model_client: Box<dyn ModelClient> = match config
         .model
         .provider

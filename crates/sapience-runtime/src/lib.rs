@@ -16,6 +16,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 const DEFAULT_SYSTEM_PROMPT: &str = concat!(
     "You are sapience, a local coding agent operating on a single workspace. ",
     "Use the available tools to inspect the repository when needed. ",
+    "Prefer find_file/search_dir/search_file to localize and open/goto/scroll to inspect code precisely. ",
     "Avoid repeating the same tool call with identical arguments unless new information requires it. ",
     "Once you have enough information, stop using tools and reply with a concise final answer for the user."
 );
@@ -79,12 +80,12 @@ where
 struct ActiveTurn<M> {
     model_client: Arc<M>,
     tool_registry: Arc<ToolRegistry>,
-    workspace_root: PathBuf,
     session_id: SessionId,
     turn_id: TurnId,
     input: UserInput,
     messages: Vec<ModelMessage>,
     available_tools: Vec<ModelToolSpec>,
+    tool_context: ToolContext,
     next_call_ordinal: u64,
     event_sender: mpsc::Sender<TurnEvent>,
 }
@@ -115,16 +116,17 @@ where
                 input_schema: spec.input_schema,
             })
             .collect();
+        let tool_context = ToolContext::new(workspace_root);
 
         Self {
             model_client,
             tool_registry,
-            workspace_root,
             session_id,
             turn_id,
             input,
             messages,
             available_tools,
+            tool_context,
             next_call_ordinal: 1,
             event_sender,
         }
@@ -219,9 +221,7 @@ where
             .tool_registry
             .invoke(
                 &call.tool_name,
-                ToolContext {
-                    workspace_root: self.workspace_root.clone(),
-                },
+                self.tool_context.clone(),
                 call.input.clone(),
             )
             .await
