@@ -14,6 +14,8 @@ pub struct ToolSpec {
     pub name: &'static str,
     /// Short human-readable description of the tool.
     pub description: &'static str,
+    /// JSON Schema describing the accepted input payload.
+    pub input_schema: serde_json::Value,
 }
 
 /// Shared execution context for tool calls.
@@ -149,9 +151,12 @@ const fn default_max_results() -> usize {
 }
 
 fn workspace_root(ctx: &ToolContext) -> Result<PathBuf> {
-    ctx.workspace_root
-        .canonicalize()
-        .with_context(|| format!("failed to resolve workspace root {}", ctx.workspace_root.display()))
+    ctx.workspace_root.canonicalize().with_context(|| {
+        format!(
+            "failed to resolve workspace root {}",
+            ctx.workspace_root.display()
+        )
+    })
 }
 
 fn resolve_workspace_path(ctx: &ToolContext, raw_path: &str) -> Result<(PathBuf, PathBuf)> {
@@ -205,14 +210,37 @@ impl Tool for ListFilesTool {
         ToolSpec {
             name: self.name(),
             description: "List files and directories within the workspace.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative path within the workspace. Defaults to \".\".",
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Whether to recurse into subdirectories. Defaults to true.",
+                    },
+                    "max_entries": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of entries to return. Defaults to 200.",
+                    }
+                },
+                "additionalProperties": false
+            }),
         }
     }
 
     async fn invoke(&self, ctx: ToolContext, input: serde_json::Value) -> Result<ToolResult> {
-        let input: ListFilesInput = serde_json::from_value(input).context("invalid list_files input")?;
+        let input: ListFilesInput =
+            serde_json::from_value(input).context("invalid list_files input")?;
         let (resolved_path, relative_path) = resolve_workspace_path(&ctx, &input.path)?;
         if !resolved_path.is_dir() {
-            bail!("list_files target is not a directory: {}", relative_display_path(&relative_path));
+            bail!(
+                "list_files target is not a directory: {}",
+                relative_display_path(&relative_path)
+            );
         }
 
         let workspace_root = workspace_root(&ctx)?;
@@ -236,7 +264,10 @@ impl Tool for ListFilesTool {
                 .map_err(|error| anyhow!(error))?;
 
             let mut rendered = relative_display_path(&relative_entry);
-            if entry.file_type().is_some_and(|file_type| file_type.is_dir()) {
+            if entry
+                .file_type()
+                .is_some_and(|file_type| file_type.is_dir())
+            {
                 rendered.push('/');
             }
             entries.push(rendered);
@@ -276,18 +307,37 @@ impl Tool for ReadFileTool {
         ToolSpec {
             name: self.name(),
             description: "Read a UTF-8 text file from the workspace.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path within the workspace.",
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
         }
     }
 
     async fn invoke(&self, ctx: ToolContext, input: serde_json::Value) -> Result<ToolResult> {
-        let input: ReadFileInput = serde_json::from_value(input).context("invalid read_file input")?;
+        let input: ReadFileInput =
+            serde_json::from_value(input).context("invalid read_file input")?;
         let (resolved_path, relative_path) = resolve_workspace_path(&ctx, &input.path)?;
         if !resolved_path.is_file() {
-            bail!("read_file target is not a file: {}", relative_display_path(&relative_path));
+            bail!(
+                "read_file target is not a file: {}",
+                relative_display_path(&relative_path)
+            );
         }
 
-        let content = fs::read_to_string(&resolved_path)
-            .with_context(|| format!("failed to read UTF-8 file {}", relative_display_path(&relative_path)))?;
+        let content = fs::read_to_string(&resolved_path).with_context(|| {
+            format!(
+                "failed to read UTF-8 file {}",
+                relative_display_path(&relative_path)
+            )
+        })?;
         let line_count = content.lines().count();
         let output_text = content
             .lines()
@@ -318,6 +368,26 @@ impl Tool for SearchTextTool {
         ToolSpec {
             name: self.name(),
             description: "Search for literal text in UTF-8 workspace files.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Literal text to search for.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Relative path within the workspace. Defaults to \".\".",
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of matches to return. Defaults to 50.",
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
         }
     }
 
@@ -348,7 +418,10 @@ impl Tool for SearchTextTool {
 
             for entry in walker {
                 let entry = entry?;
-                if !entry.file_type().is_some_and(|file_type| file_type.is_file()) {
+                if !entry
+                    .file_type()
+                    .is_some_and(|file_type| file_type.is_file())
+                {
                     continue;
                 }
 
@@ -446,7 +519,8 @@ mod tests {
         fs::create_dir(root.join("ignored")).expect("ignored dir should be created");
         fs::write(root.join(".gitignore"), "ignored/\n").expect(".gitignore should be written");
         fs::write(root.join("src/lib.rs"), "pub fn demo() {}\n").expect("file should be written");
-        fs::write(root.join("ignored/secret.txt"), "secret\n").expect("ignored file should be written");
+        fs::write(root.join("ignored/secret.txt"), "secret\n")
+            .expect("ignored file should be written");
 
         let result = ListFilesTool
             .invoke(context(root), serde_json::json!({}))
@@ -463,7 +537,10 @@ mod tests {
         let tempdir = tempdir().expect("tempdir should be created");
 
         let error = ListFilesTool
-            .invoke(context(tempdir.path()), serde_json::json!({ "path": "../" }))
+            .invoke(
+                context(tempdir.path()),
+                serde_json::json!({ "path": "../" }),
+            )
             .await
             .expect_err("list_files should reject escaping paths");
 
@@ -478,10 +555,7 @@ mod tests {
         fs::write(root.join("src/lib.rs"), "first\nsecond\n").expect("file should be written");
 
         let result = ReadFileTool
-            .invoke(
-                context(root),
-                serde_json::json!({ "path": "src/lib.rs" }),
-            )
+            .invoke(context(root), serde_json::json!({ "path": "src/lib.rs" }))
             .await
             .expect("read_file should succeed");
 
@@ -509,11 +583,8 @@ mod tests {
         let tempdir = tempdir().expect("tempdir should be created");
         let root = tempdir.path();
         fs::create_dir(root.join("src")).expect("src dir should be created");
-        fs::write(
-            root.join("src/lib.rs"),
-            "alpha\nbeta alpha\ngamma alpha\n",
-        )
-        .expect("file should be written");
+        fs::write(root.join("src/lib.rs"), "alpha\nbeta alpha\ngamma alpha\n")
+            .expect("file should be written");
 
         let result = SearchTextTool
             .invoke(
@@ -527,7 +598,10 @@ mod tests {
             .await
             .expect("search_text should succeed");
 
-        assert_eq!(result.output_text, "src/lib.rs:1:alpha\nsrc/lib.rs:2:beta alpha");
+        assert_eq!(
+            result.output_text,
+            "src/lib.rs:1:alpha\nsrc/lib.rs:2:beta alpha"
+        );
         let matches = result.metadata["matches"]
             .as_array()
             .expect("matches should be an array");

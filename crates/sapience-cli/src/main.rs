@@ -3,11 +3,15 @@
 use std::env;
 
 use anyhow::{Result, bail};
-use sapience_model::EchoModelClient;
+use sapience_model::{ModelClient, OpenAiModelClient};
 use sapience_protocol::{SessionId, TurnEvent, UserInput};
 use sapience_runtime::Runtime;
 use sapience_tools::{ListFilesTool, ReadFileTool, SearchTextTool, ToolRegistry};
 use tokio_stream::StreamExt;
+
+mod config;
+
+use crate::config::{AppConfig, ModelProvider};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -17,14 +21,21 @@ async fn main() -> Result<()> {
     }
 
     let workspace_root = env::current_dir()?;
+    let config = AppConfig::load()?;
     let mut tool_registry = ToolRegistry::new();
     tool_registry.register(ListFilesTool);
     tool_registry.register(ReadFileTool);
     tool_registry.register(SearchTextTool);
-    let runtime = Runtime::new(EchoModelClient, tool_registry, workspace_root);
-    let mut events = runtime
-        .run_turn(SessionId("local-session".to_owned()), UserInput { prompt })
-        ?;
+    let model_client: Box<dyn ModelClient> = match config
+        .model
+        .provider
+        .expect("validated config should always contain a provider")
+    {
+        ModelProvider::OpenAi => Box::new(OpenAiModelClient::new(config.openai.resolve())?),
+    };
+    let runtime = Runtime::new(model_client, tool_registry, workspace_root);
+    let mut events =
+        runtime.run_turn(SessionId("local-session".to_owned()), UserInput { prompt })?;
 
     while let Some(event) = events.next().await {
         match event {
@@ -42,10 +53,16 @@ async fn main() -> Result<()> {
                 println!("delta [{}]: {delta}", turn_id.0);
             }
             TurnEvent::ToolCallRequested { turn_id, call } => {
-                println!("tool requested [{}]: {} {}", turn_id.0, call.id.0, call.tool_name);
+                println!(
+                    "tool requested [{}]: {} {}",
+                    turn_id.0, call.id.0, call.tool_name
+                );
             }
             TurnEvent::ToolCallStarted { turn_id, call } => {
-                println!("tool started [{}]: {} {}", turn_id.0, call.id.0, call.tool_name);
+                println!(
+                    "tool started [{}]: {} {}",
+                    turn_id.0, call.id.0, call.tool_name
+                );
             }
             TurnEvent::ToolCallFinished { turn_id, result } => {
                 println!(

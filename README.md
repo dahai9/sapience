@@ -91,6 +91,32 @@ crates/
 
 - [Turn loop MVP design](docs/turn-loop-mvp-design.md)
 
+## Runtime config
+
+The CLI looks for `config.toml` at `~/.minicodex/config.toml`.
+
+`EchoModelClient` is no longer used by the CLI. You must configure `OpenAI`.
+
+Example:
+
+```toml
+[model]
+provider = "openai"
+
+[openai]
+api_key = "sk-..."
+model = "gpt-5.4-mini"
+base_url = "https://api.openai.com/v1"
+```
+
+Environment variables still override file-backed OpenAI settings:
+
+- `OPENAI_API_KEY`
+- `OPENAI_MODEL`
+- `OPENAI_BASE_URL`
+
+If `model.provider` is omitted but an `api_key` is present after env overrides, the CLI infers `openai`.
+
 ## Project quality gates
 
 - Formatting is enforced with `cargo fmt`

@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use sapience_model::{ModelClient, ModelEvent, ModelMessage, ModelRequest, ModelToolSpec};
-use sapience_protocol::{SessionId, ToolCall, ToolCallId, ToolCallResult, TurnEvent, TurnId, UserInput};
+use sapience_protocol::{
+    SessionId, ToolCall, ToolCallId, ToolCallResult, TurnEvent, TurnId, UserInput,
+};
 use sapience_tools::{ToolContext, ToolRegistry};
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
@@ -96,6 +98,7 @@ where
             .map(|spec| ModelToolSpec {
                 name: spec.name.to_owned(),
                 description: spec.description.to_owned(),
+                input_schema: spec.input_schema,
             })
             .collect();
 
@@ -174,12 +177,18 @@ where
     }
 
     async fn handle_tool_call(&mut self, call: ToolCall) -> Result<()> {
+        let call_id = if call.id.0.trim().is_empty() {
+            let generated = ToolCallId(format!("call-{}", self.next_call_ordinal));
+            self.next_call_ordinal += 1;
+            generated
+        } else {
+            call.id
+        };
         let call = ToolCall {
-            id: ToolCallId(format!("call-{}", self.next_call_ordinal)),
+            id: call_id,
             tool_name: call.tool_name,
             input: call.input,
         };
-        self.next_call_ordinal += 1;
 
         self.send_event(TurnEvent::ToolCallRequested {
             turn_id: self.turn_id.clone(),
@@ -355,10 +364,11 @@ mod tests {
     #[tokio::test]
     async fn runtime_handles_single_tool_turns() {
         let tempdir = tempdir().expect("tempdir should be created");
-        fs::write(tempdir.path().join("notes.txt"), "hello\nworld\n").expect("fixture should be written");
+        fs::write(tempdir.path().join("notes.txt"), "hello\nworld\n")
+            .expect("fixture should be written");
         let model = ScriptedModelClient::new(vec![
             vec![ModelEvent::ToolCallRequested(ToolCall {
-                id: ToolCallId("ignored".to_owned()),
+                id: ToolCallId("call_openai_1".to_owned()),
                 tool_name: "read_file".to_owned(),
                 input: serde_json::json!({ "path": "notes.txt" }),
             })],
@@ -376,7 +386,7 @@ mod tests {
             TurnEvent::ToolCallRequested {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 call: ToolCall {
-                    id: ToolCallId("call-1".to_owned()),
+                    id: ToolCallId("call_openai_1".to_owned()),
                     tool_name: "read_file".to_owned(),
                     input: serde_json::json!({ "path": "notes.txt" }),
                 },
@@ -402,7 +412,7 @@ mod tests {
             requests[1].messages.as_slice(),
             [ModelMessage::User(_), ModelMessage::ToolResult(result)]
                 if result.tool_name == "read_file"
-                    && result.tool_call_id.0 == "call-1"
+                    && result.tool_call_id.0 == "call_openai_1"
                     && result.output_text == "1: hello\n2: world"
         ));
     }
@@ -437,9 +447,7 @@ mod tests {
     #[tokio::test]
     async fn runtime_fails_on_malformed_model_streams() {
         let runtime = Runtime::new(
-            ScriptedModelClient::new(vec![vec![ModelEvent::MessageDelta(
-                "partial".to_owned(),
-            )]]),
+            ScriptedModelClient::new(vec![vec![ModelEvent::MessageDelta("partial".to_owned())]]),
             ToolRegistry::new(),
             std::env::current_dir().expect("cwd should exist"),
         );
