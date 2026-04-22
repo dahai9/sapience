@@ -1,8 +1,6 @@
 //! Model client abstractions for sapience.
 
-use std::collections::HashMap;
 use std::env;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -179,7 +177,6 @@ impl OpenAiConfig {
 pub struct OpenAiModelClient {
     http_client: reqwest::Client,
     config: OpenAiConfig,
-    response_ids_by_call_id: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl OpenAiModelClient {
@@ -192,7 +189,6 @@ impl OpenAiModelClient {
         Ok(Self {
             http_client,
             config,
-            response_ids_by_call_id: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -200,7 +196,7 @@ impl OpenAiModelClient {
         format!("{}/responses", self.config.base_url.trim_end_matches('/'))
     }
 
-    fn build_request_body(&self, request: ModelRequest) -> Result<serde_json::Value> {
+    fn build_request_body(&self, request: ModelRequest) -> serde_json::Value {
         let tools = request
             .available_tools
             .into_iter()
@@ -215,39 +211,7 @@ impl OpenAiModelClient {
             })
             .collect::<Vec<_>>();
 
-        let latest_tool_result = request
-            .messages
-            .iter()
-            .rev()
-            .find_map(|message| match message {
-                ModelMessage::ToolResult(result) => Some(result.clone()),
-                ModelMessage::System(_) | ModelMessage::User(_) => None,
-            });
-
-        if let Some(result) = latest_tool_result {
-            let previous_response_id = self
-                .response_ids_by_call_id
-                .lock()
-                .expect("response id map should be available")
-                .get(&result.tool_call_id.0)
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow!(
-                        "missing OpenAI previous_response_id for tool call {}",
-                        result.tool_call_id.0
-                    )
-                })?;
-
-            return Ok(serde_json::json!({
-                "model": self.config.model,
-                "input": [model_message_to_openai_input(ModelMessage::ToolResult(result))],
-                "tools": tools,
-                "parallel_tool_calls": false,
-                "previous_response_id": previous_response_id,
-            }));
-        }
-
-        Ok(serde_json::json!({
+        serde_json::json!({
             "model": self.config.model,
             "input": request
                 .messages
@@ -256,7 +220,7 @@ impl OpenAiModelClient {
                 .collect::<Vec<_>>(),
             "tools": tools,
             "parallel_tool_calls": false,
-        }))
+        })
     }
 
     async fn execute_request_once(
@@ -325,17 +289,11 @@ impl OpenAiModelClient {
 #[async_trait]
 impl ModelClient for OpenAiModelClient {
     async fn stream(&self, request: ModelRequest) -> Result<ReceiverStream<ModelEvent>> {
-        let body = self.build_request_body(request)?;
+        let body = self.build_request_body(request);
         let body_text = self.execute_request_with_retry(&body).await?;
 
         let response: OpenAiResponse = serde_json::from_str(&body_text)
             .context("failed to parse OpenAI Responses API body")?;
-        if let Some(function_call) = first_function_call(&response)? {
-            self.response_ids_by_call_id
-                .lock()
-                .expect("response id map should be available")
-                .insert(function_call.id.0, response.id.clone());
-        }
         let events = response_to_model_events(response)?;
         let (sender, receiver) = mpsc::channel(events.len().max(1));
         for event in events {
@@ -469,7 +427,6 @@ fn extract_output_text(output: &[OpenAiOutputItem]) -> Option<String> {
 
 #[derive(Debug, Deserialize)]
 struct OpenAiResponse {
-    id: String,
     #[serde(default)]
     output_text: Option<String>,
     #[serde(default)]
@@ -520,26 +477,24 @@ mod tests {
             base_url: "https://api.openai.com/v1".to_owned(),
         })
         .expect("client should build");
-        let body = client
-            .build_request_body(ModelRequest {
-                messages: vec![
-                    ModelMessage::System("You are a coding agent.".to_owned()),
-                    ModelMessage::User("Read src/lib.rs".to_owned()),
-                ],
-                available_tools: vec![ModelToolSpec {
-                    name: "read_file".to_owned(),
-                    description: "Read a file".to_owned(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" }
-                        },
-                        "required": ["path"],
-                        "additionalProperties": false
-                    }),
-                }],
-            })
-            .expect("request body should build");
+        let body = client.build_request_body(ModelRequest {
+            messages: vec![
+                ModelMessage::System("You are a coding agent.".to_owned()),
+                ModelMessage::User("Read src/lib.rs".to_owned()),
+            ],
+            available_tools: vec![ModelToolSpec {
+                name: "read_file".to_owned(),
+                description: "Read a file".to_owned(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            }],
+        });
 
         assert_eq!(body["model"], "gpt-5.4-mini");
         assert_eq!(body["parallel_tool_calls"], false);
@@ -550,56 +505,52 @@ mod tests {
     }
 
     #[test]
-    fn openai_followup_request_uses_previous_response_id() {
+    fn openai_followup_request_preserves_full_message_history() {
         let client = OpenAiModelClient::new(OpenAiConfig {
             api_key: "test-key".to_owned(),
             model: "gpt-5.4-mini".to_owned(),
             base_url: "https://api.openai.com/v1".to_owned(),
         })
         .expect("client should build");
-        client
-            .response_ids_by_call_id
-            .lock()
-            .expect("response id map should be available")
-            .insert("call_123".to_owned(), "resp_123".to_owned());
 
-        let body = client
-            .build_request_body(ModelRequest {
-                messages: vec![
-                    ModelMessage::User("Read src/lib.rs".to_owned()),
-                    ModelMessage::ToolResult(ToolCallResult {
-                        tool_call_id: ToolCallId("call_123".to_owned()),
-                        tool_name: "read_file".to_owned(),
-                        success: true,
-                        output_text: "1: fn main() {}".to_owned(),
-                        metadata: serde_json::json!({ "path": "src/lib.rs" }),
-                    }),
-                ],
-                available_tools: vec![ModelToolSpec {
-                    name: "read_file".to_owned(),
-                    description: "Read a file".to_owned(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" }
-                        },
-                        "required": ["path"],
-                        "additionalProperties": false
-                    }),
-                }],
-            })
-            .expect("request body should build");
+        let body = client.build_request_body(ModelRequest {
+            messages: vec![
+                ModelMessage::System("You are a coding agent.".to_owned()),
+                ModelMessage::User("Read src/lib.rs".to_owned()),
+                ModelMessage::ToolResult(ToolCallResult {
+                    tool_call_id: ToolCallId("call_123".to_owned()),
+                    tool_name: "read_file".to_owned(),
+                    success: true,
+                    output_text: "1: fn main() {}".to_owned(),
+                    metadata: serde_json::json!({ "path": "src/lib.rs" }),
+                }),
+            ],
+            available_tools: vec![ModelToolSpec {
+                name: "read_file".to_owned(),
+                description: "Read a file".to_owned(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            }],
+        });
 
-        assert_eq!(body["previous_response_id"], "resp_123");
-        assert_eq!(body["input"][0]["type"], "function_call_output");
-        assert_eq!(body["input"][0]["call_id"], "call_123");
-        assert_eq!(body["input"][0]["output"], "1: fn main() {}");
+        assert_eq!(body.get("previous_response_id"), None);
+        assert_eq!(body["input"][0]["role"], "system");
+        assert_eq!(body["input"][1]["role"], "user");
+        assert_eq!(body["input"][2]["type"], "function_call_output");
+        assert_eq!(body["input"][2]["call_id"], "call_123");
+        assert_eq!(body["input"][2]["output"], "1: fn main() {}");
         assert_eq!(
             body["input"]
                 .as_array()
                 .expect("input should be an array")
                 .len(),
-            1
+            3
         );
     }
 
