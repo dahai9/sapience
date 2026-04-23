@@ -240,7 +240,7 @@ where
         })
         .await?;
 
-        let tool_result = match self
+        let result = match self
             .tool_registry
             .invoke(
                 &call.tool_name,
@@ -249,23 +249,25 @@ where
             )
             .await
         {
-            Ok(result) => result,
+            Ok(tool_result) => ToolCallResult {
+                tool_call_id: call.id.clone(),
+                tool_name: call.tool_name.clone(),
+                success: tool_result.success,
+                output_text: tool_result.output_text,
+                metadata: tool_result.metadata,
+            },
             Err(error) => {
-                self.send_event(TurnEvent::TurnFailed {
-                    turn_id: self.turn_id.clone(),
-                    message: error.to_string(),
-                })
-                .await?;
-                return Ok(());
+                let message = error.to_string();
+                ToolCallResult {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.tool_name.clone(),
+                    success: false,
+                    output_text: message.clone(),
+                    metadata: serde_json::json!({
+                        "error": message,
+                    }),
+                }
             }
-        };
-
-        let result = ToolCallResult {
-            tool_call_id: call.id.clone(),
-            tool_name: call.tool_name.clone(),
-            success: tool_result.success,
-            output_text: tool_result.output_text,
-            metadata: tool_result.metadata,
         };
 
         self.send_event(TurnEvent::ToolCallFinished {
@@ -601,14 +603,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_fails_when_tool_invocation_errors() {
+    async fn runtime_returns_tool_errors_to_model() {
         let tempdir = tempdir().expect("tempdir should be created");
-        let model = ScriptedModelClient::new(vec![vec![ModelEvent::ToolCallRequested(ToolCall {
-            id: ToolCallId("ignored".to_owned()),
-            tool_name: "missing_tool".to_owned(),
-            input: serde_json::json!({}),
-        })]]);
-        let runtime = Runtime::new(model, ToolRegistry::new(), tempdir.path().to_path_buf());
+        let model = ScriptedModelClient::new(vec![
+            vec![ModelEvent::ToolCallRequested(ToolCall {
+                id: ToolCallId("call_openai_1".to_owned()),
+                tool_name: "read_file".to_owned(),
+                input: serde_json::json!({ "path": "missing.txt" }),
+            })],
+            vec![ModelEvent::Completed("recovered".to_owned())],
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(ReadFileTool);
+        let runtime = Runtime::new(model, tools, tempdir.path().to_path_buf());
 
         let events = collect_events(&runtime).await;
 
@@ -616,13 +623,32 @@ mod tests {
         assert!(matches!(events[1], TurnEvent::PromptBuilt { .. }));
         assert!(matches!(events[2], TurnEvent::ToolCallRequested { .. }));
         assert!(matches!(events[3], TurnEvent::ToolCallStarted { .. }));
+        assert!(matches!(
+            &events[4],
+            TurnEvent::ToolCallFinished { result, .. }
+                if !result.success
+                    && result.tool_name == "read_file"
+                    && result.output_text.contains("path does not exist")
+        ));
+        assert!(matches!(events[5], TurnEvent::PromptBuilt { .. }));
         assert_eq!(
-            events[4],
-            TurnEvent::TurnFailed {
+            events[6],
+            TurnEvent::TurnCompleted {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
-                message: "unknown tool: missing_tool".to_owned(),
+                output: "recovered".to_owned(),
             }
         );
+
+        let requests = runtime.model_client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(
+            requests[1].messages.as_slice(),
+            [ModelMessage::System(_), ModelMessage::User(_), ModelMessage::ToolResult(result)]
+                if result.tool_name == "read_file"
+                    && result.tool_call_id.0 == "call_openai_1"
+                    && !result.success
+                    && result.output_text.contains("path does not exist")
+        ));
     }
 
     #[tokio::test]
