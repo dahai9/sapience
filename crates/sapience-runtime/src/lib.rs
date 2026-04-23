@@ -1,11 +1,13 @@
 //! Runtime orchestration for sapience turns.
 
+mod context;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
-use sapience_model::{ModelClient, ModelEvent, ModelMessage, ModelRequest, ModelToolSpec};
+use sapience_model::{ModelClient, ModelEvent, ModelMessage, ModelToolSpec};
 use sapience_protocol::{
     SessionId, ToolCall, ToolCallId, ToolCallResult, TurnEvent, TurnId, UserInput,
 };
@@ -13,7 +15,9 @@ use sapience_tools::{ToolContext, ToolRegistry};
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
-const DEFAULT_SYSTEM_PROMPT: &str = concat!(
+pub use context::{ContextManager, DefaultContextManager, PromptBundle};
+
+pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = concat!(
     "You are sapience, a local coding agent operating on a single workspace. ",
     "Use the available tools to inspect the repository when needed. ",
     "Prefer find_file/search_dir/search_file to localize and open/goto/scroll to inspect code precisely. ",
@@ -83,8 +87,9 @@ struct ActiveTurn<M> {
     session_id: SessionId,
     turn_id: TurnId,
     input: UserInput,
-    messages: Vec<ModelMessage>,
+    conversation_messages: Vec<ModelMessage>,
     available_tools: Vec<ModelToolSpec>,
+    context_manager: DefaultContextManager,
     tool_context: ToolContext,
     next_call_ordinal: u64,
     event_sender: mpsc::Sender<TurnEvent>,
@@ -103,10 +108,7 @@ where
         input: UserInput,
         event_sender: mpsc::Sender<TurnEvent>,
     ) -> Self {
-        let messages = vec![
-            ModelMessage::System(DEFAULT_SYSTEM_PROMPT.to_owned()),
-            ModelMessage::User(input.prompt.clone()),
-        ];
+        let conversation_messages = vec![ModelMessage::User(input.prompt.clone())];
         let available_tools = tool_registry
             .specs()
             .into_iter()
@@ -116,6 +118,7 @@ where
                 input_schema: spec.input_schema,
             })
             .collect();
+        let context_manager = DefaultContextManager::new(workspace_root.clone());
         let tool_context = ToolContext::new(workspace_root);
 
         Self {
@@ -124,8 +127,9 @@ where
             session_id,
             turn_id,
             input,
-            messages,
+            conversation_messages,
             available_tools,
+            context_manager,
             tool_context,
             next_call_ordinal: 1,
             event_sender,
@@ -141,11 +145,17 @@ where
         .await?;
 
         loop {
-            let request = ModelRequest {
-                messages: self.messages.clone(),
-                available_tools: self.available_tools.clone(),
-            };
-            let mut model_stream = self.model_client.stream(request).await?;
+            let prompt = self
+                .context_manager
+                .build_prompt(&self.conversation_messages, &self.available_tools)?;
+            self.send_event(TurnEvent::PromptBuilt {
+                turn_id: self.turn_id.clone(),
+                message_count: prompt.message_count,
+                available_tool_count: prompt.available_tool_count,
+                project_instruction_path: prompt.project_instruction_path.clone(),
+            })
+            .await?;
+            let mut model_stream = self.model_client.stream(prompt.request).await?;
             let mut assistant_output = String::new();
             let mut saw_terminal_event = false;
 
@@ -201,7 +211,7 @@ where
             return;
         }
 
-        self.messages
+        self.conversation_messages
             .push(ModelMessage::Assistant(std::mem::take(assistant_output)));
     }
 
@@ -263,7 +273,8 @@ where
             result: result.clone(),
         })
         .await?;
-        self.messages.push(ModelMessage::ToolResult(result));
+        self.conversation_messages
+            .push(ModelMessage::ToolResult(result));
 
         Ok(())
     }
@@ -371,13 +382,14 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_streams_message_only_turns() {
+        let tempdir = tempdir().expect("tempdir should be created");
         let runtime = Runtime::new(
             ScriptedModelClient::new(vec![vec![
                 ModelEvent::MessageDelta("thinking".to_owned()),
                 ModelEvent::Completed("done".to_owned()),
             ]]),
             ToolRegistry::new(),
-            std::env::current_dir().expect("cwd should exist"),
+            tempdir.path().to_path_buf(),
         );
 
         let events = collect_events(&runtime).await;
@@ -385,18 +397,64 @@ mod tests {
         assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
         assert_eq!(
             events[1],
+            TurnEvent::PromptBuilt {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                message_count: 2,
+                available_tool_count: 0,
+                project_instruction_path: None,
+            }
+        );
+        assert_eq!(
+            events[2],
             TurnEvent::MessageDelta {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 delta: "thinking".to_owned(),
             }
         );
         assert_eq!(
-            events[2],
+            events[3],
             TurnEvent::TurnCompleted {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 output: "done".to_owned(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_emits_prompt_built_with_workspace_instructions() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        fs::write(
+            tempdir.path().join("AGENTS.md"),
+            "# Repo Rules\nPrefer tests before edits.\n",
+        )
+        .expect("agents file should be written");
+        let runtime = Runtime::new(
+            ScriptedModelClient::new(vec![vec![ModelEvent::Completed("done".to_owned())]]),
+            ToolRegistry::new(),
+            tempdir.path().to_path_buf(),
+        );
+
+        let events = collect_events(&runtime).await;
+
+        assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
+        assert_eq!(
+            events[1],
+            TurnEvent::PromptBuilt {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                message_count: 2,
+                available_tool_count: 0,
+                project_instruction_path: Some("AGENTS.md".to_owned()),
+            }
+        );
+
+        let requests = runtime.model_client.requests();
+        match &requests[0].messages[0] {
+            ModelMessage::System(text) => {
+                assert!(text.contains("Repository instructions from AGENTS.md"));
+                assert!(text.contains("Prefer tests before edits."));
+            }
+            other => panic!("expected system message, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -421,6 +479,15 @@ mod tests {
         assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
         assert_eq!(
             events[1],
+            TurnEvent::PromptBuilt {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                message_count: 2,
+                available_tool_count: 1,
+                project_instruction_path: None,
+            }
+        );
+        assert_eq!(
+            events[2],
             TurnEvent::ToolCallRequested {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 call: ToolCall {
@@ -430,10 +497,19 @@ mod tests {
                 },
             }
         );
-        assert!(matches!(events[2], TurnEvent::ToolCallStarted { .. }));
-        assert!(matches!(events[3], TurnEvent::ToolCallFinished { .. }));
+        assert!(matches!(events[3], TurnEvent::ToolCallStarted { .. }));
+        assert!(matches!(events[4], TurnEvent::ToolCallFinished { .. }));
         assert_eq!(
-            events[4],
+            events[5],
+            TurnEvent::PromptBuilt {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                message_count: 3,
+                available_tool_count: 1,
+                project_instruction_path: None,
+            }
+        );
+        assert_eq!(
+            events[6],
             TurnEvent::TurnCompleted {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 output: "summarized".to_owned(),
@@ -480,15 +556,33 @@ mod tests {
         assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
         assert_eq!(
             events[1],
+            TurnEvent::PromptBuilt {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                message_count: 2,
+                available_tool_count: 1,
+                project_instruction_path: None,
+            }
+        );
+        assert_eq!(
+            events[2],
             TurnEvent::MessageDelta {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 delta: "I'll read the file first.".to_owned(),
             }
         );
-        assert!(matches!(events[2], TurnEvent::ToolCallRequested { .. }));
-        assert!(matches!(events[3], TurnEvent::ToolCallStarted { .. }));
-        assert!(matches!(events[4], TurnEvent::ToolCallFinished { .. }));
-        assert!(matches!(events[5], TurnEvent::TurnCompleted { .. }));
+        assert!(matches!(events[3], TurnEvent::ToolCallRequested { .. }));
+        assert!(matches!(events[4], TurnEvent::ToolCallStarted { .. }));
+        assert!(matches!(events[5], TurnEvent::ToolCallFinished { .. }));
+        assert_eq!(
+            events[6],
+            TurnEvent::PromptBuilt {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                message_count: 4,
+                available_tool_count: 1,
+                project_instruction_path: None,
+            }
+        );
+        assert!(matches!(events[7], TurnEvent::TurnCompleted { .. }));
 
         let requests = runtime.model_client.requests();
         assert_eq!(requests.len(), 2);
@@ -508,24 +602,22 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_fails_when_tool_invocation_errors() {
+        let tempdir = tempdir().expect("tempdir should be created");
         let model = ScriptedModelClient::new(vec![vec![ModelEvent::ToolCallRequested(ToolCall {
             id: ToolCallId("ignored".to_owned()),
             tool_name: "missing_tool".to_owned(),
             input: serde_json::json!({}),
         })]]);
-        let runtime = Runtime::new(
-            model,
-            ToolRegistry::new(),
-            std::env::current_dir().expect("cwd should exist"),
-        );
+        let runtime = Runtime::new(model, ToolRegistry::new(), tempdir.path().to_path_buf());
 
         let events = collect_events(&runtime).await;
 
         assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
-        assert!(matches!(events[1], TurnEvent::ToolCallRequested { .. }));
-        assert!(matches!(events[2], TurnEvent::ToolCallStarted { .. }));
+        assert!(matches!(events[1], TurnEvent::PromptBuilt { .. }));
+        assert!(matches!(events[2], TurnEvent::ToolCallRequested { .. }));
+        assert!(matches!(events[3], TurnEvent::ToolCallStarted { .. }));
         assert_eq!(
-            events[3],
+            events[4],
             TurnEvent::TurnFailed {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 message: "unknown tool: missing_tool".to_owned(),
@@ -535,24 +627,26 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_fails_on_malformed_model_streams() {
+        let tempdir = tempdir().expect("tempdir should be created");
         let runtime = Runtime::new(
             ScriptedModelClient::new(vec![vec![ModelEvent::MessageDelta("partial".to_owned())]]),
             ToolRegistry::new(),
-            std::env::current_dir().expect("cwd should exist"),
+            tempdir.path().to_path_buf(),
         );
 
         let events = collect_events(&runtime).await;
 
         assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
+        assert!(matches!(events[1], TurnEvent::PromptBuilt { .. }));
         assert_eq!(
-            events[1],
+            events[2],
             TurnEvent::MessageDelta {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 delta: "partial".to_owned(),
             }
         );
         assert_eq!(
-            events[2],
+            events[3],
             TurnEvent::TurnFailed {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 message: "model stream ended without a terminal event".to_owned(),
@@ -614,11 +708,13 @@ mod tests {
         let events = collect_events(&runtime).await;
 
         assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
-        assert!(matches!(events[1], TurnEvent::ToolCallRequested { .. }));
-        assert!(matches!(events[2], TurnEvent::ToolCallStarted { .. }));
-        assert!(matches!(events[3], TurnEvent::ToolCallFinished { .. }));
+        assert!(matches!(events[1], TurnEvent::PromptBuilt { .. }));
+        assert!(matches!(events[2], TurnEvent::ToolCallRequested { .. }));
+        assert!(matches!(events[3], TurnEvent::ToolCallStarted { .. }));
+        assert!(matches!(events[4], TurnEvent::ToolCallFinished { .. }));
+        assert!(matches!(events[5], TurnEvent::PromptBuilt { .. }));
         assert_eq!(
-            events[4],
+            events[6],
             TurnEvent::TurnFailed {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
                 message: "runtime error: simulated provider failure".to_owned(),
