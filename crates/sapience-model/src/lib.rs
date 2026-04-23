@@ -1,11 +1,12 @@
 //! Model client abstractions for sapience.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use reqwest::StatusCode;
+use reqwest::{Response, StatusCode};
 use sapience_protocol::{ToolCall, ToolCallId, ToolCallResult};
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -224,13 +225,14 @@ impl OpenAiModelClient {
                 .collect::<Vec<_>>(),
             "tools": tools,
             "parallel_tool_calls": false,
+            "stream": true,
         })
     }
 
-    async fn execute_request_once(
+    async fn execute_stream_request_once(
         &self,
         body: &serde_json::Value,
-    ) -> std::result::Result<String, OpenAiRequestError> {
+    ) -> std::result::Result<Response, OpenAiRequestError> {
         let response = self
             .http_client
             .post(self.endpoint_url())
@@ -246,31 +248,35 @@ impl OpenAiModelClient {
             })?;
 
         let status = response.status();
-        let body_text = response.text().await.map_err(|error| {
-            OpenAiRequestError::new(
-                format!("failed to read OpenAI Responses API body: {error}"),
-                error.is_timeout() || error.is_body(),
-            )
-        })?;
 
         if !status.is_success() {
+            let body_text = response.text().await.map_err(|error| {
+                OpenAiRequestError::new(
+                    format!("failed to read OpenAI Responses API error body: {error}"),
+                    error.is_timeout() || error.is_body(),
+                )
+            })?;
+
             return Err(OpenAiRequestError::new(
                 format!("OpenAI Responses API returned {status}: {body_text}"),
                 is_retryable_status(status),
             ));
         }
 
-        Ok(body_text)
+        Ok(response)
     }
 
-    async fn execute_request_with_retry(&self, body: &serde_json::Value) -> Result<String> {
+    async fn execute_stream_request_with_retry(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<Response> {
         let mut attempt_count: usize = 0;
 
         loop {
             attempt_count += 1;
 
-            match self.execute_request_once(body).await {
-                Ok(body_text) => return Ok(body_text),
+            match self.execute_stream_request_once(body).await {
+                Ok(response) => return Ok(response),
                 Err(error) => {
                     let Some(delay_secs) = OPENAI_RETRY_DELAYS_SECS
                         .get(attempt_count.saturating_sub(1))
@@ -294,19 +300,14 @@ impl OpenAiModelClient {
 impl ModelClient for OpenAiModelClient {
     async fn stream(&self, request: ModelRequest) -> Result<ReceiverStream<ModelEvent>> {
         let body = self.build_request_body(request);
-        let body_text = self.execute_request_with_retry(&body).await?;
+        let response = self.execute_stream_request_with_retry(&body).await?;
 
-        let response: OpenAiResponse = serde_json::from_str(&body_text)
-            .context("failed to parse OpenAI Responses API body")?;
-        let events = response_to_model_events(response)?;
-        let (sender, receiver) = mpsc::channel(events.len().max(1));
-        for event in events {
-            sender
-                .send(event)
-                .await
-                .expect("model event channel should be open while streaming");
-        }
-        drop(sender);
+        let (sender, receiver) = mpsc::channel(16);
+        tokio::spawn(async move {
+            if let Err(error) = stream_openai_response(response, sender.clone()).await {
+                let _ = sender.send(ModelEvent::Failed(error.to_string())).await;
+            }
+        });
 
         Ok(ReceiverStream::new(receiver))
     }
@@ -368,6 +369,76 @@ fn model_message_to_openai_input(message: ModelMessage) -> serde_json::Value {
             "output": result.output_text,
         }),
     }
+}
+
+async fn stream_openai_response(
+    mut response: Response,
+    sender: mpsc::Sender<ModelEvent>,
+) -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut state = OpenAiStreamState::default();
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("failed to read OpenAI Responses API stream")?
+    {
+        buffer.extend_from_slice(&chunk);
+        if process_sse_buffer(&mut buffer, &mut state, &sender).await? {
+            return Ok(());
+        }
+    }
+
+    if !buffer.is_empty() {
+        let event = std::mem::take(&mut buffer);
+        if process_sse_event_bytes(&event, &mut state, &sender).await? {
+            return Ok(());
+        }
+    }
+
+    if state.terminal_seen {
+        Ok(())
+    } else {
+        bail!("OpenAI streaming response ended before a terminal event")
+    }
+}
+
+async fn process_sse_buffer(
+    buffer: &mut Vec<u8>,
+    state: &mut OpenAiStreamState,
+    sender: &mpsc::Sender<ModelEvent>,
+) -> Result<bool> {
+    while let Some(event) = take_sse_event(buffer) {
+        if process_sse_event_bytes(&event, state, sender).await? {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+async fn process_sse_event_bytes(
+    event: &[u8],
+    state: &mut OpenAiStreamState,
+    sender: &mpsc::Sender<ModelEvent>,
+) -> Result<bool> {
+    let Some(sse_event) = parse_sse_event(event)? else {
+        return Ok(false);
+    };
+
+    let action = state.handle_event(&sse_event)?;
+    let should_stop = matches!(action, OpenAiStreamAction::Stop(_));
+    let events = match action {
+        OpenAiStreamAction::Continue(events) | OpenAiStreamAction::Stop(events) => events,
+    };
+
+    for event in events {
+        if sender.send(event).await.is_err() {
+            return Ok(true);
+        }
+    }
+
+    Ok(should_stop)
 }
 
 fn response_to_model_events(response: OpenAiResponse) -> Result<Vec<ModelEvent>> {
@@ -432,6 +503,357 @@ fn extract_message_text(content: &[OpenAiMessageContent]) -> Option<String> {
         .join("");
 
     if text.is_empty() { None } else { Some(text) }
+}
+
+#[derive(Debug, Default)]
+struct OpenAiStreamState {
+    output_text: String,
+    completed_output_text: Option<String>,
+    function_calls: BTreeMap<usize, PendingFunctionCall>,
+    terminal_seen: bool,
+}
+
+impl OpenAiStreamState {
+    fn handle_event(&mut self, event: &SseEvent) -> Result<OpenAiStreamAction> {
+        let payload: serde_json::Value = serde_json::from_str(&event.data)
+            .with_context(|| format!("failed to parse OpenAI stream event data: {}", event.data))?;
+        let event_type = payload
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .or(event.event.as_deref())
+            .unwrap_or("unknown");
+
+        match event_type {
+            "response.output_text.delta" => Ok(self.handle_output_text_delta(&payload)),
+            "response.output_text.done" => {
+                self.completed_output_text = string_field(&payload, "text");
+                Ok(OpenAiStreamAction::Continue(Vec::new()))
+            }
+            "response.output_item.added" => {
+                self.record_function_call_item(&payload);
+                Ok(OpenAiStreamAction::Continue(Vec::new()))
+            }
+            "response.function_call_arguments.delta" => {
+                self.record_function_call_arguments_delta(&payload);
+                Ok(OpenAiStreamAction::Continue(Vec::new()))
+            }
+            "response.function_call_arguments.done" => self.handle_function_call_done(&payload),
+            "response.output_item.done" => self.handle_output_item_done(&payload),
+            "response.completed" => self.handle_response_completed(&payload),
+            "response.failed" | "response.incomplete" => Ok(self.handle_response_failure(&payload)),
+            "error" => Ok(OpenAiStreamAction::Stop(vec![ModelEvent::Failed(
+                stream_error_message(&payload),
+            )])),
+            _ => Ok(OpenAiStreamAction::Continue(Vec::new())),
+        }
+    }
+
+    fn handle_output_text_delta(&mut self, payload: &serde_json::Value) -> OpenAiStreamAction {
+        let Some(delta) = string_field(payload, "delta").filter(|delta| !delta.is_empty()) else {
+            return OpenAiStreamAction::Continue(Vec::new());
+        };
+
+        self.output_text.push_str(&delta);
+        OpenAiStreamAction::Continue(vec![ModelEvent::MessageDelta(delta)])
+    }
+
+    fn record_function_call_item(&mut self, payload: &serde_json::Value) {
+        let Some(item) = payload
+            .get("item")
+            .filter(|item| is_function_call_item(item))
+        else {
+            return;
+        };
+        let Some(output_index) = output_index(payload) else {
+            return;
+        };
+
+        self.function_calls
+            .entry(output_index)
+            .or_default()
+            .merge_item(item);
+    }
+
+    fn record_function_call_arguments_delta(&mut self, payload: &serde_json::Value) {
+        let Some(output_index) = output_index(payload) else {
+            return;
+        };
+        let Some(delta) = string_field(payload, "delta") else {
+            return;
+        };
+
+        self.function_calls
+            .entry(output_index)
+            .or_default()
+            .arguments
+            .push_str(&delta);
+    }
+
+    fn handle_function_call_done(
+        &mut self,
+        payload: &serde_json::Value,
+    ) -> Result<OpenAiStreamAction> {
+        self.terminal_seen = true;
+        let output_index = output_index(payload).unwrap_or_default();
+        let mut function_call = self
+            .function_calls
+            .remove(&output_index)
+            .unwrap_or_default();
+
+        if let Some(item) = payload.get("item") {
+            function_call.merge_item(item);
+        } else {
+            function_call.merge_payload(payload);
+        }
+
+        Ok(OpenAiStreamAction::Stop(vec![
+            function_call.into_model_event()?,
+        ]))
+    }
+
+    fn handle_output_item_done(
+        &mut self,
+        payload: &serde_json::Value,
+    ) -> Result<OpenAiStreamAction> {
+        let Some(item) = payload
+            .get("item")
+            .filter(|item| is_function_call_item(item))
+        else {
+            return Ok(OpenAiStreamAction::Continue(Vec::new()));
+        };
+        let output_index = output_index(payload).unwrap_or_default();
+        let mut function_call = self
+            .function_calls
+            .remove(&output_index)
+            .unwrap_or_default();
+        function_call.merge_item(item);
+        self.terminal_seen = true;
+
+        Ok(OpenAiStreamAction::Stop(vec![
+            function_call.into_model_event()?,
+        ]))
+    }
+
+    fn handle_response_completed(
+        &mut self,
+        payload: &serde_json::Value,
+    ) -> Result<OpenAiStreamAction> {
+        self.terminal_seen = true;
+
+        if !self.output_text.is_empty() {
+            return Ok(OpenAiStreamAction::Stop(vec![ModelEvent::Completed(
+                self.output_text.clone(),
+            )]));
+        }
+
+        if let Some(text) = self
+            .completed_output_text
+            .as_ref()
+            .filter(|text| !text.is_empty())
+        {
+            return Ok(OpenAiStreamAction::Stop(vec![
+                ModelEvent::MessageDelta(text.clone()),
+                ModelEvent::Completed(text.clone()),
+            ]));
+        }
+
+        if let Some(response) = payload.get("response") {
+            let response = serde_json::from_value(response.clone())
+                .context("failed to parse completed OpenAI stream response")?;
+            return Ok(OpenAiStreamAction::Stop(response_to_model_events(
+                response,
+            )?));
+        }
+
+        Ok(OpenAiStreamAction::Stop(vec![ModelEvent::Failed(
+            "OpenAI stream completed without text or tool calls".to_owned(),
+        )]))
+    }
+
+    fn handle_response_failure(&mut self, payload: &serde_json::Value) -> OpenAiStreamAction {
+        self.terminal_seen = true;
+
+        let message = payload
+            .get("response")
+            .and_then(|response| serde_json::from_value::<OpenAiResponse>(response.clone()).ok())
+            .map_or_else(
+                || stream_error_message(payload),
+                |response| response.empty_output_message(),
+            );
+
+        OpenAiStreamAction::Stop(vec![ModelEvent::Failed(message)])
+    }
+}
+
+#[derive(Debug)]
+enum OpenAiStreamAction {
+    Continue(Vec<ModelEvent>),
+    Stop(Vec<ModelEvent>),
+}
+
+#[derive(Debug, Default)]
+struct PendingFunctionCall {
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+impl PendingFunctionCall {
+    fn merge_item(&mut self, item: &serde_json::Value) {
+        if self.call_id.is_none() {
+            self.call_id = string_field(item, "call_id").or_else(|| string_field(item, "id"));
+        }
+        if self.name.is_none() {
+            self.name = string_field(item, "name");
+        }
+        if self.arguments.is_empty()
+            && let Some(arguments) = string_field(item, "arguments")
+        {
+            self.arguments = arguments;
+        }
+    }
+
+    fn merge_payload(&mut self, payload: &serde_json::Value) {
+        if self.call_id.is_none() {
+            self.call_id = string_field(payload, "call_id")
+                .or_else(|| string_field(payload, "item_id"))
+                .or_else(|| string_field(payload, "id"));
+        }
+        if self.name.is_none() {
+            self.name = string_field(payload, "name");
+        }
+        if self.arguments.is_empty()
+            && let Some(arguments) = string_field(payload, "arguments")
+        {
+            self.arguments = arguments;
+        }
+    }
+
+    fn into_model_event(self) -> Result<ModelEvent> {
+        let call_id = self
+            .call_id
+            .filter(|call_id| !call_id.is_empty())
+            .context("OpenAI function call stream did not include a call id")?;
+        let name = self
+            .name
+            .filter(|name| !name.is_empty())
+            .context("OpenAI function call stream did not include a function name")?;
+        let arguments = if self.arguments.is_empty() {
+            "{}"
+        } else {
+            self.arguments.as_str()
+        };
+        let input = serde_json::from_str(arguments)
+            .with_context(|| format!("failed to parse OpenAI tool arguments for {name}"))?;
+
+        Ok(ModelEvent::ToolCallRequested(ToolCall {
+            id: ToolCallId(call_id),
+            tool_name: name,
+            input,
+        }))
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct SseEvent {
+    event: Option<String>,
+    data: String,
+}
+
+fn take_sse_event(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let (start, end) = sse_delimiter(buffer)?;
+    let event = buffer[..start].to_vec();
+    buffer.drain(..end);
+    Some(event)
+}
+
+fn sse_delimiter(buffer: &[u8]) -> Option<(usize, usize)> {
+    let lf = find_subslice(buffer, b"\n\n").map(|start| (start, start + 2));
+    let crlf = find_subslice(buffer, b"\r\n\r\n").map(|start| (start, start + 4));
+
+    match (lf, crlf) {
+        (Some(lf), Some(crlf)) => Some(if lf.0 < crlf.0 { lf } else { crlf }),
+        (Some(lf), None) => Some(lf),
+        (None, Some(crlf)) => Some(crlf),
+        (None, None) => None,
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn parse_sse_event(event: &[u8]) -> Result<Option<SseEvent>> {
+    let event = std::str::from_utf8(event).context("failed to decode OpenAI SSE event")?;
+    let mut event_name = None;
+    let mut data_lines = Vec::new();
+
+    for line in event.lines() {
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+
+        if let Some(value) = line.strip_prefix("event:") {
+            event_name = Some(trim_sse_value(value).to_owned());
+        } else if let Some(value) = line.strip_prefix("data:") {
+            data_lines.push(trim_sse_value(value));
+        }
+    }
+
+    if data_lines.is_empty() {
+        return Ok(None);
+    }
+
+    let data = data_lines.join("\n");
+    if data == "[DONE]" {
+        return Ok(None);
+    }
+
+    Ok(Some(SseEvent {
+        event: event_name,
+        data,
+    }))
+}
+
+fn trim_sse_value(value: &str) -> &str {
+    value.strip_prefix(' ').unwrap_or(value)
+}
+
+fn string_field(value: &serde_json::Value, field: &str) -> Option<String> {
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn output_index(value: &serde_json::Value) -> Option<usize> {
+    value
+        .get("output_index")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+}
+
+fn is_function_call_item(item: &serde_json::Value) -> bool {
+    item.get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|item_type| item_type == "function_call")
+}
+
+fn stream_error_message(payload: &serde_json::Value) -> String {
+    if let Some(message) = payload
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(serde_json::Value::as_str)
+    {
+        return message.to_owned();
+    }
+
+    payload
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| format!("OpenAI stream failed: {payload}"), str::to_owned)
 }
 
 #[derive(Debug, Deserialize)]
@@ -503,11 +925,38 @@ enum OpenAiMessageContent {
 mod tests {
     use super::{
         ModelEvent, ModelMessage, ModelRequest, ModelToolSpec, OpenAiConfig, OpenAiModelClient,
-        OpenAiRequestError, OpenAiResponse, is_retryable_status, model_message_to_openai_input,
-        response_to_model_events,
+        OpenAiRequestError, OpenAiResponse, OpenAiStreamAction, OpenAiStreamState,
+        is_retryable_status, model_message_to_openai_input, parse_sse_event,
+        response_to_model_events, take_sse_event,
     };
     use reqwest::StatusCode;
     use sapience_protocol::{ToolCallId, ToolCallResult};
+
+    fn model_events_from_sse_text(input: &str) -> Vec<ModelEvent> {
+        let mut buffer = input.as_bytes().to_vec();
+        let mut state = OpenAiStreamState::default();
+        let mut events = Vec::new();
+
+        while let Some(event) = take_sse_event(&mut buffer) {
+            let Some(event) = parse_sse_event(&event).expect("SSE event should parse") else {
+                continue;
+            };
+            let action = state
+                .handle_event(&event)
+                .expect("OpenAI stream event should parse");
+            let should_stop = matches!(action, OpenAiStreamAction::Stop(_));
+            match action {
+                OpenAiStreamAction::Continue(new_events) | OpenAiStreamAction::Stop(new_events) => {
+                    events.extend(new_events);
+                }
+            }
+            if should_stop {
+                break;
+            }
+        }
+
+        events
+    }
 
     #[test]
     fn openai_request_body_uses_function_tools_and_outputs() {
@@ -538,6 +987,7 @@ mod tests {
 
         assert_eq!(body["model"], "gpt-5.4-mini");
         assert_eq!(body["parallel_tool_calls"], false);
+        assert_eq!(body["stream"], true);
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["name"], "read_file");
         assert_eq!(body["input"][0]["role"], "system");
@@ -702,6 +1152,79 @@ mod tests {
             vec![ModelEvent::Failed(
                 "OpenAI response did not contain text or tool calls (status=completed)".to_owned()
             )]
+        );
+    }
+
+    #[test]
+    fn stream_events_parse_text_deltas() {
+        let events = model_events_from_sse_text(
+            r#"event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Hi"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":" there"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"status":"completed","output":[]}}
+
+"#,
+        );
+
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::MessageDelta("Hi".to_owned()),
+                ModelEvent::MessageDelta(" there".to_owned()),
+                ModelEvent::Completed("Hi there".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_events_parse_function_call_arguments() {
+        let events = model_events_from_sse_text(
+            r#"event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_123","type":"function_call","call_id":"call_123","name":"open","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\""}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":":\"src/lib.rs\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","output_index":0,"item":{"id":"fc_123","type":"function_call","call_id":"call_123","name":"open","arguments":"{\"path\":\"src/lib.rs\"}"}}
+
+"#,
+        );
+
+        assert_eq!(
+            events,
+            vec![ModelEvent::ToolCallRequested(sapience_protocol::ToolCall {
+                id: sapience_protocol::ToolCallId("call_123".to_owned()),
+                tool_name: "open".to_owned(),
+                input: serde_json::json!({
+                    "path": "src/lib.rs",
+                }),
+            })]
+        );
+    }
+
+    #[test]
+    fn stream_events_fall_back_to_completed_response_output() {
+        let events = model_events_from_sse_text(
+            r#"event: response.completed
+data: {"type":"response.completed","response":{"status":"completed","output_text":"Final answer."}}
+
+"#,
+        );
+
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::MessageDelta("Final answer.".to_owned()),
+                ModelEvent::Completed("Final answer.".to_owned()),
+            ]
         );
     }
 
