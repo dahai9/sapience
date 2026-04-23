@@ -13,6 +13,7 @@ use sapience_protocol::{
 };
 use sapience_tools::{ToolContext, ToolRegistry};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 pub use context::{ContextManager, DefaultContextManager, PromptBundle};
@@ -65,13 +66,22 @@ where
         session_id: SessionId,
         input: UserInput,
     ) -> Result<ReceiverStream<TurnEvent>> {
+        Ok(self.run_turn_controlled(session_id, input)?.into_events())
+    }
+
+    /// Runs a single turn and returns both event stream and cancellation handle.
+    pub fn run_turn_controlled(
+        &self,
+        session_id: SessionId,
+        input: UserInput,
+    ) -> Result<RunningTurn> {
         let turn_id = TurnId(format!(
             "turn-{}",
             self.next_turn_ordinal.fetch_add(1, Ordering::Relaxed)
         ));
         let conversation_messages = vec![ModelMessage::User(input.prompt.clone())];
         let (sender, receiver) = mpsc::channel(32);
-        let mut active_turn = ActiveTurn::new(ActiveTurnInit {
+        let active_turn = ActiveTurn::new(ActiveTurnInit {
             model_client: Arc::clone(&self.model_client),
             tool_registry: Arc::clone(&self.tool_registry),
             workspace_root: self.workspace_root.clone(),
@@ -84,15 +94,53 @@ where
             event_sender: sender,
         });
 
-        tokio::spawn(async move {
-            if let Err(error) = active_turn.run().await {
-                let _ = active_turn
-                    .send_turn_failed(format!("runtime error: {error}"))
-                    .await;
-            }
-        });
+        Ok(spawn_active_turn(active_turn, receiver))
+    }
+}
 
-        Ok(ReceiverStream::new(receiver))
+/// A running turn with a stream of events and an abort handle.
+pub struct RunningTurn {
+    events: ReceiverStream<TurnEvent>,
+    abort_handle: AbortHandle,
+}
+
+impl RunningTurn {
+    /// Returns a mutable event stream for this turn.
+    pub const fn events_mut(&mut self) -> &mut ReceiverStream<TurnEvent> {
+        &mut self.events
+    }
+
+    /// Aborts the in-flight turn task.
+    pub fn abort(&self) {
+        self.abort_handle.abort();
+    }
+
+    /// Consumes the handle and returns only the event stream.
+    #[must_use]
+    pub fn into_events(self) -> ReceiverStream<TurnEvent> {
+        self.events
+    }
+}
+
+fn spawn_active_turn<M>(
+    mut active_turn: ActiveTurn<M>,
+    receiver: mpsc::Receiver<TurnEvent>,
+) -> RunningTurn
+where
+    M: ModelClient + Send + Sync + 'static,
+{
+    let join_handle = tokio::spawn(async move {
+        if let Err(error) = active_turn.run().await {
+            let _ = active_turn
+                .send_turn_failed(format!("runtime error: {error}"))
+                .await;
+        }
+    });
+    let abort_handle = join_handle.abort_handle();
+
+    RunningTurn {
+        events: ReceiverStream::new(receiver),
+        abort_handle,
     }
 }
 
@@ -140,6 +188,11 @@ where
 
     /// Runs one turn using the session's persisted conversation state.
     pub fn run_turn(&self, input: UserInput) -> Result<ReceiverStream<TurnEvent>> {
+        Ok(self.run_turn_controlled(input)?.into_events())
+    }
+
+    /// Runs one turn with a cancellation handle.
+    pub fn run_turn_controlled(&self, input: UserInput) -> Result<RunningTurn> {
         let turn_id = TurnId(format!(
             "turn-{}",
             self.next_turn_ordinal.fetch_add(1, Ordering::Relaxed)
@@ -155,7 +208,7 @@ where
         };
 
         let (sender, receiver) = mpsc::channel(32);
-        let mut active_turn = ActiveTurn::new(ActiveTurnInit {
+        let active_turn = ActiveTurn::new(ActiveTurnInit {
             model_client: Arc::clone(&self.model_client),
             tool_registry: Arc::clone(&self.tool_registry),
             workspace_root: self.workspace_root.clone(),
@@ -168,15 +221,7 @@ where
             event_sender: sender,
         });
 
-        tokio::spawn(async move {
-            if let Err(error) = active_turn.run().await {
-                let _ = active_turn
-                    .send_turn_failed(format!("runtime error: {error}"))
-                    .await;
-            }
-        });
-
-        Ok(ReceiverStream::new(receiver))
+        Ok(spawn_active_turn(active_turn, receiver))
     }
 }
 
