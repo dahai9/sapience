@@ -30,6 +30,8 @@ pub enum ModelMessage {
     System(String),
     /// A user instruction message.
     User(String),
+    /// An assistant message produced earlier in the turn.
+    Assistant(String),
     /// A tool result made available for the next model iteration.
     ToolResult(ToolCallResult),
 }
@@ -88,7 +90,9 @@ impl ModelClient for EchoModelClient {
             .rev()
             .find_map(|message| match message {
                 ModelMessage::User(prompt) => Some(format!("sapience bootstrap reply: {prompt}")),
-                ModelMessage::System(_) | ModelMessage::ToolResult(_) => None,
+                ModelMessage::System(_)
+                | ModelMessage::Assistant(_)
+                | ModelMessage::ToolResult(_) => None,
             })
             .unwrap_or_else(|| "sapience bootstrap reply:".to_owned());
 
@@ -354,6 +358,10 @@ fn model_message_to_openai_input(message: ModelMessage) -> serde_json::Value {
             "role": "user",
             "content": text,
         }),
+        ModelMessage::Assistant(text) => serde_json::json!({
+            "role": "assistant",
+            "content": text,
+        }),
         ModelMessage::ToolResult(result) => serde_json::json!({
             "type": "function_call_output",
             "call_id": result.tool_call_id.0,
@@ -363,14 +371,44 @@ fn model_message_to_openai_input(message: ModelMessage) -> serde_json::Value {
 }
 
 fn response_to_model_events(response: OpenAiResponse) -> Result<Vec<ModelEvent>> {
-    if let Some(function_call) = first_function_call(&response)? {
-        return Ok(vec![ModelEvent::ToolCallRequested(function_call)]);
+    let mut events = Vec::new();
+    let mut aggregated_output = String::new();
+
+    for item in &response.output {
+        match item {
+            OpenAiOutputItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                let arguments = serde_json::from_str(arguments)
+                    .with_context(|| format!("failed to parse OpenAI tool arguments for {name}"))?;
+                events.push(ModelEvent::ToolCallRequested(ToolCall {
+                    id: ToolCallId(call_id.clone()),
+                    tool_name: name.clone(),
+                    input: arguments,
+                }));
+                return Ok(events);
+            }
+            OpenAiOutputItem::Message { content } => {
+                let Some(text) = extract_message_text(content) else {
+                    continue;
+                };
+                aggregated_output.push_str(&text);
+                events.push(ModelEvent::MessageDelta(text));
+            }
+            OpenAiOutputItem::Other => {}
+        }
+    }
+
+    if !aggregated_output.is_empty() {
+        events.push(ModelEvent::Completed(aggregated_output));
+        return Ok(events);
     }
 
     let output_text = response
         .output_text
         .filter(|text| !text.is_empty())
-        .or_else(|| extract_output_text(&response.output))
         .ok_or_else(|| anyhow!("OpenAI response did not contain text or tool calls"))?;
 
     Ok(vec![
@@ -379,50 +417,17 @@ fn response_to_model_events(response: OpenAiResponse) -> Result<Vec<ModelEvent>>
     ])
 }
 
-fn first_function_call(response: &OpenAiResponse) -> Result<Option<ToolCall>> {
-    response
-        .output
+fn extract_message_text(content: &[OpenAiMessageContent]) -> Option<String> {
+    let text = content
         .iter()
-        .find_map(|item| match item {
-            OpenAiOutputItem::FunctionCall {
-                call_id,
-                name,
-                arguments,
-            } => Some((call_id.as_str(), name.as_str(), arguments.as_str())),
-            OpenAiOutputItem::Message { .. } | OpenAiOutputItem::Other => None,
+        .filter_map(|entry| match entry {
+            OpenAiMessageContent::OutputText { text } => Some(text.as_str()),
+            OpenAiMessageContent::Other => None,
         })
-        .map(|(call_id, name, arguments)| {
-            let arguments = serde_json::from_str(arguments)
-                .with_context(|| format!("failed to parse OpenAI tool arguments for {name}"))?;
-            Ok(ToolCall {
-                id: ToolCallId(call_id.to_owned()),
-                tool_name: name.to_owned(),
-                input: arguments,
-            })
-        })
-        .transpose()
-}
+        .collect::<Vec<_>>()
+        .join("");
 
-fn extract_output_text(output: &[OpenAiOutputItem]) -> Option<String> {
-    let text_fragments = output
-        .iter()
-        .flat_map(|item| match item {
-            OpenAiOutputItem::Message { content } => content
-                .iter()
-                .filter_map(|entry| match entry {
-                    OpenAiMessageContent::OutputText { text } => Some(text.clone()),
-                    OpenAiMessageContent::Other => None,
-                })
-                .collect::<Vec<_>>(),
-            OpenAiOutputItem::FunctionCall { .. } | OpenAiOutputItem::Other => Vec::new(),
-        })
-        .collect::<Vec<_>>();
-
-    if text_fragments.is_empty() {
-        None
-    } else {
-        Some(text_fragments.join(""))
-    }
+    if text.is_empty() { None } else { Some(text) }
 }
 
 #[derive(Debug, Deserialize)]
@@ -517,6 +522,7 @@ mod tests {
             messages: vec![
                 ModelMessage::System("You are a coding agent.".to_owned()),
                 ModelMessage::User("Read src/lib.rs".to_owned()),
+                ModelMessage::Assistant("I'll inspect the file first.".to_owned()),
                 ModelMessage::ToolResult(ToolCallResult {
                     tool_call_id: ToolCallId("call_123".to_owned()),
                     tool_name: "read_file".to_owned(),
@@ -542,15 +548,17 @@ mod tests {
         assert_eq!(body.get("previous_response_id"), None);
         assert_eq!(body["input"][0]["role"], "system");
         assert_eq!(body["input"][1]["role"], "user");
-        assert_eq!(body["input"][2]["type"], "function_call_output");
-        assert_eq!(body["input"][2]["call_id"], "call_123");
-        assert_eq!(body["input"][2]["output"], "1: fn main() {}");
+        assert_eq!(body["input"][2]["role"], "assistant");
+        assert_eq!(body["input"][2]["content"], "I'll inspect the file first.");
+        assert_eq!(body["input"][3]["type"], "function_call_output");
+        assert_eq!(body["input"][3]["call_id"], "call_123");
+        assert_eq!(body["input"][3]["output"], "1: fn main() {}");
         assert_eq!(
             body["input"]
                 .as_array()
                 .expect("input should be an array")
                 .len(),
-            3
+            4
         );
     }
 
@@ -580,6 +588,47 @@ mod tests {
                     "path": "crates",
                 }),
             })]
+        );
+    }
+
+    #[test]
+    fn response_preserves_text_before_function_calls() {
+        let response: OpenAiResponse = serde_json::from_value(serde_json::json!({
+            "id": "resp_456",
+            "output": [
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "I will inspect the runtime first."
+                        }
+                    ]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_456",
+                    "name": "search_text",
+                    "arguments": "{\"query\":\"Runtime\",\"path\":\"crates\"}"
+                }
+            ]
+        }))
+        .expect("response should deserialize");
+
+        let events = response_to_model_events(response).expect("response should parse");
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::MessageDelta("I will inspect the runtime first.".to_owned()),
+                ModelEvent::ToolCallRequested(sapience_protocol::ToolCall {
+                    id: sapience_protocol::ToolCallId("call_456".to_owned()),
+                    tool_name: "search_text".to_owned(),
+                    input: serde_json::json!({
+                        "query": "Runtime",
+                        "path": "crates",
+                    }),
+                }),
+            ]
         );
     }
 

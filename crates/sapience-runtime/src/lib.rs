@@ -146,11 +146,13 @@ where
                 available_tools: self.available_tools.clone(),
             };
             let mut model_stream = self.model_client.stream(request).await?;
+            let mut assistant_output = String::new();
             let mut saw_terminal_event = false;
 
             while let Some(model_event) = model_stream.next().await {
                 match model_event {
                     ModelEvent::MessageDelta(delta) => {
+                        assistant_output.push_str(&delta);
                         self.send_event(TurnEvent::MessageDelta {
                             turn_id: self.turn_id.clone(),
                             delta,
@@ -159,6 +161,7 @@ where
                     }
                     ModelEvent::ToolCallRequested(call) => {
                         saw_terminal_event = true;
+                        self.record_assistant_message(&mut assistant_output);
                         self.handle_tool_call(call).await?;
                         break;
                     }
@@ -190,6 +193,16 @@ where
                 return Ok(());
             }
         }
+    }
+
+    fn record_assistant_message(&mut self, assistant_output: &mut String) {
+        if assistant_output.trim().is_empty() {
+            assistant_output.clear();
+            return;
+        }
+
+        self.messages
+            .push(ModelMessage::Assistant(std::mem::take(assistant_output)));
     }
 
     async fn handle_tool_call(&mut self, call: ToolCall) -> Result<()> {
@@ -439,6 +452,57 @@ mod tests {
                 if result.tool_name == "read_file"
                     && result.tool_call_id.0 == "call_openai_1"
                     && result.output_text == "1: hello\n2: world"
+        ));
+    }
+
+    #[tokio::test]
+    async fn runtime_preserves_assistant_messages_before_tool_calls() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        fs::write(tempdir.path().join("notes.txt"), "hello\nworld\n")
+            .expect("fixture should be written");
+        let model = ScriptedModelClient::new(vec![
+            vec![
+                ModelEvent::MessageDelta("I'll read the file first.".to_owned()),
+                ModelEvent::ToolCallRequested(ToolCall {
+                    id: ToolCallId("call_openai_1".to_owned()),
+                    tool_name: "read_file".to_owned(),
+                    input: serde_json::json!({ "path": "notes.txt" }),
+                }),
+            ],
+            vec![ModelEvent::Completed("summarized".to_owned())],
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(ReadFileTool);
+        let runtime = Runtime::new(model, tools, tempdir.path().to_path_buf());
+
+        let events = collect_events(&runtime).await;
+
+        assert!(matches!(events[0], TurnEvent::TurnStarted { .. }));
+        assert_eq!(
+            events[1],
+            TurnEvent::MessageDelta {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                delta: "I'll read the file first.".to_owned(),
+            }
+        );
+        assert!(matches!(events[2], TurnEvent::ToolCallRequested { .. }));
+        assert!(matches!(events[3], TurnEvent::ToolCallStarted { .. }));
+        assert!(matches!(events[4], TurnEvent::ToolCallFinished { .. }));
+        assert!(matches!(events[5], TurnEvent::TurnCompleted { .. }));
+
+        let requests = runtime.model_client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(
+            requests[1].messages.as_slice(),
+            [
+                ModelMessage::System(_),
+                ModelMessage::User(_),
+                ModelMessage::Assistant(assistant),
+                ModelMessage::ToolResult(result)
+            ] if assistant == "I'll read the file first."
+                && result.tool_name == "read_file"
+                && result.tool_call_id.0 == "call_openai_1"
+                && result.output_text == "1: hello\n2: world"
         ));
     }
 
