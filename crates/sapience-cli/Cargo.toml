@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+crossterm.workspace = true
 sapience-model = { path = "../sapience-model" }
 sapience-protocol = { path = "../sapience-protocol" }
 sapience-runtime = { path = "../sapience-runtime" }

@@ -3,11 +3,14 @@
 use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use sapience_model::{ModelClient, OpenAiModelClient};
 use sapience_protocol::{SessionId, TurnEvent, UserInput};
-use sapience_runtime::{Runtime, RuntimeSession};
+use sapience_runtime::{RunningTurn, Runtime, RuntimeSession};
 use sapience_tools::{ListFilesTool, ToolRegistry, register_swe_read_tools};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
@@ -51,27 +54,29 @@ async fn run_single_turn(runtime: &Runtime<Box<dyn ModelClient>>, prompt: String
 
 async fn run_interactive(runtime: Runtime<Box<dyn ModelClient>>) -> Result<()> {
     let session = runtime.start_session(SessionId("local-session".to_owned()));
-    println!("sapience interactive mode. Commands: clear, /clear, exit, quit.");
+    let mut ctrl_c_state = CtrlCState::default();
+    println!(
+        "sapience interactive mode. Commands: /clear, /quit. During a turn: Esc or Ctrl-C interrupts; Ctrl-C twice quits."
+    );
 
     loop {
         print!("sapience> ");
         io::stdout().flush()?;
 
-        let mut line = String::new();
-        if io::stdin().read_line(&mut line)? == 0 {
-            println!();
-            return Ok(());
-        }
-
-        match parse_repl_action(&line) {
+        match read_repl_action(&mut ctrl_c_state)? {
             ReplAction::Empty => {}
             ReplAction::Clear => {
+                ctrl_c_state.reset();
                 session.clear()?;
                 println!("session context cleared");
             }
             ReplAction::Exit => return Ok(()),
             ReplAction::Prompt(prompt) => {
-                run_session_turn(&session, prompt).await?;
+                ctrl_c_state.reset();
+                if run_session_turn(&session, prompt, &mut ctrl_c_state).await? == TurnOutcome::Quit
+                {
+                    return Ok(());
+                }
             }
         }
     }
@@ -80,9 +85,10 @@ async fn run_interactive(runtime: Runtime<Box<dyn ModelClient>>) -> Result<()> {
 async fn run_session_turn(
     session: &RuntimeSession<Box<dyn ModelClient>>,
     prompt: String,
-) -> Result<()> {
-    let events = session.run_turn(UserInput { prompt })?;
-    print_turn_events(events).await
+    ctrl_c_state: &mut CtrlCState,
+) -> Result<TurnOutcome> {
+    let turn = session.run_turn_controlled(UserInput { prompt })?;
+    print_running_turn(turn, ctrl_c_state).await
 }
 
 async fn print_turn_events(mut events: ReceiverStream<TurnEvent>) -> Result<()> {
@@ -111,9 +117,199 @@ fn parse_repl_action(input: &str) -> ReplAction {
     let trimmed = input.trim();
     match trimmed {
         "" => ReplAction::Empty,
-        "clear" | "/clear" => ReplAction::Clear,
-        "exit" | "/exit" | "quit" | "/quit" => ReplAction::Exit,
+        "/clear" => ReplAction::Clear,
+        "/quit" => ReplAction::Exit,
         prompt => ReplAction::Prompt(prompt.to_owned()),
+    }
+}
+
+fn read_repl_action(ctrl_c_state: &mut CtrlCState) -> Result<ReplAction> {
+    let raw_mode = RawModeGuard::enable()?;
+    let mut input = String::new();
+
+    loop {
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+
+        if is_ctrl_c(key) {
+            if ctrl_c_state.consume_second_press() {
+                drop(raw_mode);
+                println!();
+                return Ok(ReplAction::Exit);
+            }
+
+            drop(raw_mode);
+            println!();
+            println!("press Ctrl-C again to quit, or use /quit");
+            return Ok(ReplAction::Empty);
+        }
+
+        match key.code {
+            KeyCode::Enter => {
+                drop(raw_mode);
+                println!();
+                return Ok(parse_repl_action(&input));
+            }
+            KeyCode::Esc => {
+                input.clear();
+                drop(raw_mode);
+                println!();
+                return Ok(ReplAction::Empty);
+            }
+            KeyCode::Backspace => {
+                if input.pop().is_some() {
+                    print!("\x08 \x08");
+                    io::stdout().flush()?;
+                }
+            }
+            KeyCode::Char(ch) => {
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    input.push(ch);
+                    print!("{ch}");
+                    io::stdout().flush()?;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn print_running_turn(
+    mut turn: RunningTurn,
+    ctrl_c_state: &mut CtrlCState,
+) -> Result<TurnOutcome> {
+    let mut raw_mode = RawModeGuard::enable()?;
+    let mut printer = EventPrinter::default();
+
+    loop {
+        if let Some(control) = poll_turn_control(ctrl_c_state)? {
+            turn.abort();
+            let _cooked_mode = raw_mode.suspend()?;
+            printer.finish()?;
+            match control {
+                TurnControl::Interrupt => {
+                    println!("interrupted");
+                    return Ok(TurnOutcome::Interrupted);
+                }
+                TurnControl::Quit => return Ok(TurnOutcome::Quit),
+            }
+        }
+
+        match tokio::time::timeout(Duration::from_millis(50), turn.events_mut().next()).await {
+            Ok(Some(event)) => {
+                let _cooked_mode = raw_mode.suspend()?;
+                printer.print(event)?;
+            }
+            Ok(None) => {
+                let _cooked_mode = raw_mode.suspend()?;
+                printer.finish()?;
+                return Ok(TurnOutcome::Completed);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn poll_turn_control(ctrl_c_state: &mut CtrlCState) -> Result<Option<TurnControl>> {
+    while event::poll(Duration::from_millis(0))? {
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+
+        if is_ctrl_c(key) {
+            if ctrl_c_state.consume_second_press() {
+                return Ok(Some(TurnControl::Quit));
+            }
+            return Ok(Some(TurnControl::Interrupt));
+        }
+
+        if key.code == KeyCode::Esc {
+            ctrl_c_state.reset();
+            return Ok(Some(TurnControl::Interrupt));
+        }
+    }
+
+    Ok(None)
+}
+
+fn is_ctrl_c(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+#[derive(Debug, Default)]
+struct CtrlCState {
+    pending_exit: bool,
+}
+
+impl CtrlCState {
+    const fn reset(&mut self) {
+        self.pending_exit = false;
+    }
+
+    const fn consume_second_press(&mut self) -> bool {
+        if self.pending_exit {
+            return true;
+        }
+
+        self.pending_exit = true;
+        false
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum TurnControl {
+    Interrupt,
+    Quit,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum TurnOutcome {
+    Completed,
+    Interrupted,
+    Quit,
+}
+
+struct RawModeGuard {
+    enabled: bool,
+}
+
+impl RawModeGuard {
+    fn enable() -> Result<Self> {
+        enable_raw_mode()?;
+        Ok(Self { enabled: true })
+    }
+
+    fn suspend(&mut self) -> Result<RawModeSuspend<'_>> {
+        if self.enabled {
+            disable_raw_mode()?;
+            self.enabled = false;
+        }
+
+        Ok(RawModeSuspend { guard: self })
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.enabled {
+            let _ = disable_raw_mode();
+        }
+    }
+}
+
+struct RawModeSuspend<'a> {
+    guard: &'a mut RawModeGuard,
+}
+
+impl Drop for RawModeSuspend<'_> {
+    fn drop(&mut self) {
+        if !self.guard.enabled && enable_raw_mode().is_ok() {
+            self.guard.enabled = true;
+        }
     }
 }
 
@@ -228,8 +424,15 @@ mod tests {
     fn parse_repl_action_recognizes_commands() {
         assert_eq!(parse_repl_action(""), ReplAction::Empty);
         assert_eq!(parse_repl_action("  /clear  "), ReplAction::Clear);
-        assert_eq!(parse_repl_action("clear"), ReplAction::Clear);
-        assert_eq!(parse_repl_action("quit"), ReplAction::Exit);
+        assert_eq!(parse_repl_action("/quit"), ReplAction::Exit);
+        assert_eq!(
+            parse_repl_action("clear"),
+            ReplAction::Prompt("clear".to_owned())
+        );
+        assert_eq!(
+            parse_repl_action("quit"),
+            ReplAction::Prompt("quit".to_owned())
+        );
         assert_eq!(
             parse_repl_action("explain this repo"),
             ReplAction::Prompt("explain this repo".to_owned())
