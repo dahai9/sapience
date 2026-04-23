@@ -3,8 +3,8 @@
 mod context;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use sapience_model::{ModelClient, ModelEvent, ModelMessage, ModelToolSpec};
@@ -48,6 +48,17 @@ where
         }
     }
 
+    /// Starts a stateful local session that can run multiple turns.
+    #[must_use]
+    pub fn start_session(&self, session_id: SessionId) -> RuntimeSession<M> {
+        RuntimeSession::new(
+            Arc::clone(&self.model_client),
+            Arc::clone(&self.tool_registry),
+            self.workspace_root.clone(),
+            session_id,
+        )
+    }
+
     /// Runs a single turn and returns a stream of runtime events.
     pub fn run_turn(
         &self,
@@ -58,16 +69,20 @@ where
             "turn-{}",
             self.next_turn_ordinal.fetch_add(1, Ordering::Relaxed)
         ));
+        let conversation_messages = vec![ModelMessage::User(input.prompt.clone())];
         let (sender, receiver) = mpsc::channel(32);
-        let mut active_turn = ActiveTurn::new(
-            Arc::clone(&self.model_client),
-            Arc::clone(&self.tool_registry),
-            self.workspace_root.clone(),
+        let mut active_turn = ActiveTurn::new(ActiveTurnInit {
+            model_client: Arc::clone(&self.model_client),
+            tool_registry: Arc::clone(&self.tool_registry),
+            workspace_root: self.workspace_root.clone(),
             session_id,
             turn_id,
             input,
-            sender,
-        );
+            conversation_messages,
+            tool_context: ToolContext::new(self.workspace_root.clone()),
+            session_state: None,
+            event_sender: sender,
+        });
 
         tokio::spawn(async move {
             if let Err(error) = active_turn.run().await {
@@ -78,6 +93,104 @@ where
         });
 
         Ok(ReceiverStream::new(receiver))
+    }
+}
+
+/// A stateful runtime session for interactive multi-turn CLI use.
+pub struct RuntimeSession<M> {
+    model_client: Arc<M>,
+    tool_registry: Arc<ToolRegistry>,
+    workspace_root: PathBuf,
+    session_id: SessionId,
+    next_turn_ordinal: AtomicU64,
+    state: Arc<Mutex<RuntimeSessionState>>,
+}
+
+impl<M> RuntimeSession<M>
+where
+    M: ModelClient + Send + Sync + 'static,
+{
+    fn new(
+        model_client: Arc<M>,
+        tool_registry: Arc<ToolRegistry>,
+        workspace_root: PathBuf,
+        session_id: SessionId,
+    ) -> Self {
+        Self {
+            model_client,
+            tool_registry,
+            workspace_root: workspace_root.clone(),
+            session_id,
+            next_turn_ordinal: AtomicU64::new(1),
+            state: Arc::new(Mutex::new(RuntimeSessionState::new(workspace_root))),
+        }
+    }
+
+    /// Clears persisted conversation and tool viewer state for the session.
+    pub fn clear(&self) -> Result<()> {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("runtime session state is poisoned"))?;
+            *state = RuntimeSessionState::new(self.workspace_root.clone());
+        }
+        Ok(())
+    }
+
+    /// Runs one turn using the session's persisted conversation state.
+    pub fn run_turn(&self, input: UserInput) -> Result<ReceiverStream<TurnEvent>> {
+        let turn_id = TurnId(format!(
+            "turn-{}",
+            self.next_turn_ordinal.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (conversation_messages, tool_context) = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("runtime session state is poisoned"))?;
+            let mut conversation_messages = state.conversation_messages.clone();
+            conversation_messages.push(ModelMessage::User(input.prompt.clone()));
+            (conversation_messages, state.tool_context.clone())
+        };
+
+        let (sender, receiver) = mpsc::channel(32);
+        let mut active_turn = ActiveTurn::new(ActiveTurnInit {
+            model_client: Arc::clone(&self.model_client),
+            tool_registry: Arc::clone(&self.tool_registry),
+            workspace_root: self.workspace_root.clone(),
+            session_id: self.session_id.clone(),
+            turn_id,
+            input,
+            conversation_messages,
+            tool_context,
+            session_state: Some(Arc::clone(&self.state)),
+            event_sender: sender,
+        });
+
+        tokio::spawn(async move {
+            if let Err(error) = active_turn.run().await {
+                let _ = active_turn
+                    .send_turn_failed(format!("runtime error: {error}"))
+                    .await;
+            }
+        });
+
+        Ok(ReceiverStream::new(receiver))
+    }
+}
+
+struct RuntimeSessionState {
+    conversation_messages: Vec<ModelMessage>,
+    tool_context: ToolContext,
+}
+
+impl RuntimeSessionState {
+    fn new(workspace_root: PathBuf) -> Self {
+        Self {
+            conversation_messages: Vec::new(),
+            tool_context: ToolContext::new(workspace_root),
+        }
     }
 }
 
@@ -92,6 +205,20 @@ struct ActiveTurn<M> {
     context_manager: DefaultContextManager,
     tool_context: ToolContext,
     next_call_ordinal: u64,
+    session_state: Option<Arc<Mutex<RuntimeSessionState>>>,
+    event_sender: mpsc::Sender<TurnEvent>,
+}
+
+struct ActiveTurnInit<M> {
+    model_client: Arc<M>,
+    tool_registry: Arc<ToolRegistry>,
+    workspace_root: PathBuf,
+    session_id: SessionId,
+    turn_id: TurnId,
+    input: UserInput,
+    conversation_messages: Vec<ModelMessage>,
+    tool_context: ToolContext,
+    session_state: Option<Arc<Mutex<RuntimeSessionState>>>,
     event_sender: mpsc::Sender<TurnEvent>,
 }
 
@@ -99,17 +226,9 @@ impl<M> ActiveTurn<M>
 where
     M: ModelClient + Send + Sync + 'static,
 {
-    fn new(
-        model_client: Arc<M>,
-        tool_registry: Arc<ToolRegistry>,
-        workspace_root: PathBuf,
-        session_id: SessionId,
-        turn_id: TurnId,
-        input: UserInput,
-        event_sender: mpsc::Sender<TurnEvent>,
-    ) -> Self {
-        let conversation_messages = vec![ModelMessage::User(input.prompt.clone())];
-        let available_tools = tool_registry
+    fn new(init: ActiveTurnInit<M>) -> Self {
+        let available_tools = init
+            .tool_registry
             .specs()
             .into_iter()
             .map(|spec| ModelToolSpec {
@@ -118,21 +237,21 @@ where
                 input_schema: spec.input_schema,
             })
             .collect();
-        let context_manager = DefaultContextManager::new(workspace_root.clone());
-        let tool_context = ToolContext::new(workspace_root);
+        let context_manager = DefaultContextManager::new(init.workspace_root);
 
         Self {
-            model_client,
-            tool_registry,
-            session_id,
-            turn_id,
-            input,
-            conversation_messages,
+            model_client: init.model_client,
+            tool_registry: init.tool_registry,
+            session_id: init.session_id,
+            turn_id: init.turn_id,
+            input: init.input,
+            conversation_messages: init.conversation_messages,
             available_tools,
             context_manager,
-            tool_context,
+            tool_context: init.tool_context,
             next_call_ordinal: 1,
-            event_sender,
+            session_state: init.session_state,
+            event_sender: init.event_sender,
         }
     }
 
@@ -176,6 +295,7 @@ where
                         break;
                     }
                     ModelEvent::Completed(output) => {
+                        self.commit_session_messages(&output)?;
                         self.send_event(TurnEvent::TurnCompleted {
                             turn_id: self.turn_id.clone(),
                             output,
@@ -281,6 +401,34 @@ where
         Ok(())
     }
 
+    fn commit_session_messages(&self, output: &str) -> Result<()> {
+        let Some(session_state) = &self.session_state else {
+            return Ok(());
+        };
+
+        let mut conversation_messages = self
+            .conversation_messages
+            .iter()
+            .filter_map(|message| match message {
+                ModelMessage::User(text) => Some(ModelMessage::User(text.clone())),
+                ModelMessage::Assistant(text) => Some(ModelMessage::Assistant(text.clone())),
+                ModelMessage::System(_) | ModelMessage::ToolResult(_) => None,
+            })
+            .collect::<Vec<_>>();
+
+        if !output.trim().is_empty() {
+            conversation_messages.push(ModelMessage::Assistant(output.to_owned()));
+        }
+
+        {
+            let mut state = session_state
+                .lock()
+                .map_err(|_| anyhow!("runtime session state is poisoned"))?;
+            state.conversation_messages = conversation_messages;
+        }
+        Ok(())
+    }
+
     async fn send_turn_failed(&self, message: String) -> Result<()> {
         self.send_event(TurnEvent::TurnFailed {
             turn_id: self.turn_id.clone(),
@@ -382,6 +530,25 @@ mod tests {
         events
     }
 
+    async fn collect_session_events<M>(
+        session: &crate::RuntimeSession<M>,
+        prompt: &str,
+    ) -> Vec<TurnEvent>
+    where
+        M: ModelClient + Send + Sync + 'static,
+    {
+        let mut stream = session
+            .run_turn(UserInput {
+                prompt: prompt.to_owned(),
+            })
+            .expect("turn should start");
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event);
+        }
+        events
+    }
+
     #[tokio::test]
     async fn runtime_streams_message_only_turns() {
         let tempdir = tempdir().expect("tempdir should be created");
@@ -420,6 +587,75 @@ mod tests {
                 output: "done".to_owned(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_session_preserves_history_between_turns() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let runtime = Runtime::new(
+            ScriptedModelClient::new(vec![
+                vec![ModelEvent::Completed("first answer".to_owned())],
+                vec![ModelEvent::Completed("second answer".to_owned())],
+            ]),
+            ToolRegistry::new(),
+            tempdir.path().to_path_buf(),
+        );
+        let session = runtime.start_session(SessionId("local-session".to_owned()));
+
+        let first_events = collect_session_events(&session, "first question").await;
+        let second_events = collect_session_events(&session, "second question").await;
+
+        assert!(matches!(
+            first_events.last(),
+            Some(TurnEvent::TurnCompleted { output, .. }) if output == "first answer"
+        ));
+        assert!(matches!(
+            second_events.last(),
+            Some(TurnEvent::TurnCompleted { output, .. }) if output == "second answer"
+        ));
+
+        let requests = runtime.model_client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(
+            requests[0].messages.as_slice(),
+            [ModelMessage::System(_), ModelMessage::User(prompt)] if prompt == "first question"
+        ));
+        assert!(matches!(
+            requests[1].messages.as_slice(),
+            [
+                ModelMessage::System(_),
+                ModelMessage::User(first_prompt),
+                ModelMessage::Assistant(first_answer),
+                ModelMessage::User(second_prompt),
+            ] if first_prompt == "first question"
+                && first_answer == "first answer"
+                && second_prompt == "second question"
+        ));
+    }
+
+    #[tokio::test]
+    async fn runtime_session_clear_drops_persisted_history() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let runtime = Runtime::new(
+            ScriptedModelClient::new(vec![
+                vec![ModelEvent::Completed("first answer".to_owned())],
+                vec![ModelEvent::Completed("second answer".to_owned())],
+            ]),
+            ToolRegistry::new(),
+            tempdir.path().to_path_buf(),
+        );
+        let session = runtime.start_session(SessionId("local-session".to_owned()));
+
+        let _ = collect_session_events(&session, "first question").await;
+        session.clear().expect("session should clear");
+        let _ = collect_session_events(&session, "second question").await;
+
+        let requests = runtime.model_client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(
+            requests[1].messages.as_slice(),
+            [ModelMessage::System(_), ModelMessage::User(prompt)] if prompt == "second question"
+        ));
     }
 
     #[tokio::test]
