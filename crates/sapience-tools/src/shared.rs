@@ -33,11 +33,11 @@ pub fn resolve_workspace_path(ctx: &ToolContext, raw_path: &str) -> Result<(Path
         PathBuf::from(raw_path)
     };
 
-    if input.is_absolute() {
-        bail!("absolute paths are not allowed: {}", input.display());
-    }
-
-    let candidate = workspace_root.join(&input);
+    let candidate = if input.is_absolute() {
+        input.clone()
+    } else {
+        workspace_root.join(&input)
+    };
     let resolved = candidate
         .canonicalize()
         .with_context(|| format!("path does not exist: {}", input.display()))?;
@@ -112,4 +112,47 @@ pub fn collect_matches(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::{relative_display_path, resolve_workspace_path};
+    use crate::ToolContext;
+
+    #[test]
+    fn resolve_workspace_path_accepts_absolute_paths_inside_workspace() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let root = tempdir.path();
+        fs::create_dir(root.join("src")).expect("src dir should be created");
+        fs::write(root.join("src/lib.rs"), "fn demo() {}\n").expect("file should be written");
+        let absolute_path = root.join("src/lib.rs");
+
+        let (_resolved, relative_path) = resolve_workspace_path(
+            &ToolContext::new(root.to_path_buf()),
+            &absolute_path.display().to_string(),
+        )
+        .expect("workspace-local absolute path should resolve");
+
+        assert_eq!(relative_display_path(&relative_path), "src/lib.rs");
+    }
+
+    #[test]
+    fn resolve_workspace_path_rejects_absolute_paths_outside_workspace() {
+        let workspace = tempdir().expect("workspace tempdir should be created");
+        let outside = tempdir().expect("outside tempdir should be created");
+        fs::write(outside.path().join("secret.txt"), "secret\n").expect("file should be written");
+        let absolute_path = outside.path().join("secret.txt");
+
+        let error = resolve_workspace_path(
+            &ToolContext::new(workspace.path().to_path_buf()),
+            &absolute_path.display().to_string(),
+        )
+        .expect_err("outside absolute path should be rejected");
+
+        assert!(error.to_string().contains("escapes workspace root"));
+    }
 }
