@@ -325,6 +325,7 @@ where
 
             while let Some(model_event) = model_stream.next().await {
                 match model_event {
+                    ModelEvent::ResponseCreated(_) => {}
                     ModelEvent::MessageDelta(delta) => {
                         assistant_output.push_str(&delta);
                         self.send_event(TurnEvent::MessageDelta {
@@ -404,6 +405,8 @@ where
             call: call.clone(),
         })
         .await?;
+        self.conversation_messages
+            .push(ModelMessage::ToolCall(call.clone()));
 
         let result = match self
             .tool_registry
@@ -441,7 +444,7 @@ where
         })
         .await?;
         self.conversation_messages
-            .push(ModelMessage::ToolResult(result));
+            .push(ModelMessage::ToolResult(result.clone()));
 
         Ok(())
     }
@@ -457,7 +460,9 @@ where
             .filter_map(|message| match message {
                 ModelMessage::User(text) => Some(ModelMessage::User(text.clone())),
                 ModelMessage::Assistant(text) => Some(ModelMessage::Assistant(text.clone())),
-                ModelMessage::System(_) | ModelMessage::ToolResult(_) => None,
+                ModelMessage::System(_)
+                | ModelMessage::ToolCall(_)
+                | ModelMessage::ToolResult(_) => None,
             })
             .collect::<Vec<_>>();
 
@@ -786,7 +791,7 @@ mod tests {
             events[5],
             TurnEvent::PromptBuilt {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
-                message_count: 3,
+                message_count: 4,
                 available_tool_count: 1,
                 project_instruction_path: None,
             }
@@ -807,8 +812,66 @@ mod tests {
         ));
         assert!(matches!(
             requests[1].messages.as_slice(),
-            [ModelMessage::System(_), ModelMessage::User(_), ModelMessage::ToolResult(result)]
-                if result.tool_name == "read_file"
+            [
+                ModelMessage::System(_),
+                ModelMessage::User(_),
+                ModelMessage::ToolCall(call),
+                ModelMessage::ToolResult(result),
+            ] if call.tool_name == "read_file"
+                    && call.id.0 == "call_openai_1"
+                    && call.input == serde_json::json!({ "path": "notes.txt" })
+                    && result.tool_name == "read_file"
+                    && result.tool_call_id.0 == "call_openai_1"
+                    && result.output_text == "1: hello\n2: world"
+        ));
+    }
+
+    #[tokio::test]
+    async fn runtime_continues_tool_loop_with_manual_function_call_history() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        fs::write(tempdir.path().join("notes.txt"), "hello\nworld\n")
+            .expect("fixture should be written");
+        let model = ScriptedModelClient::new(vec![
+            vec![
+                ModelEvent::ResponseCreated("resp_123".to_owned()),
+                ModelEvent::ToolCallRequested(ToolCall {
+                    id: ToolCallId("call_openai_1".to_owned()),
+                    tool_name: "read_file".to_owned(),
+                    input: serde_json::json!({ "path": "notes.txt" }),
+                }),
+            ],
+            vec![ModelEvent::Completed("summarized".to_owned())],
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(ReadFileTool);
+        let runtime = Runtime::new(model, tools, tempdir.path().to_path_buf());
+
+        let events = collect_events(&runtime).await;
+
+        assert_eq!(
+            events[5],
+            TurnEvent::PromptBuilt {
+                turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
+                message_count: 4,
+                available_tool_count: 1,
+                project_instruction_path: None,
+            }
+        );
+
+        let requests = runtime.model_client.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].previous_response_id, None);
+        assert!(matches!(
+            requests[1].messages.as_slice(),
+            [
+                ModelMessage::System(_),
+                ModelMessage::User(_),
+                ModelMessage::ToolCall(call),
+                ModelMessage::ToolResult(result),
+            ] if call.tool_name == "read_file"
+                    && call.id.0 == "call_openai_1"
+                    && call.input == serde_json::json!({ "path": "notes.txt" })
+                    && result.tool_name == "read_file"
                     && result.tool_call_id.0 == "call_openai_1"
                     && result.output_text == "1: hello\n2: world"
         ));
@@ -860,7 +923,7 @@ mod tests {
             events[6],
             TurnEvent::PromptBuilt {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
-                message_count: 4,
+                message_count: 5,
                 available_tool_count: 1,
                 project_instruction_path: None,
             }
@@ -875,8 +938,12 @@ mod tests {
                 ModelMessage::System(_),
                 ModelMessage::User(_),
                 ModelMessage::Assistant(assistant),
+                ModelMessage::ToolCall(call),
                 ModelMessage::ToolResult(result)
             ] if assistant == "I'll read the file first."
+                && call.tool_name == "read_file"
+                && call.id.0 == "call_openai_1"
+                && call.input == serde_json::json!({ "path": "notes.txt" })
                 && result.tool_name == "read_file"
                 && result.tool_call_id.0 == "call_openai_1"
                 && result.output_text == "1: hello\n2: world"
@@ -924,8 +991,15 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert!(matches!(
             requests[1].messages.as_slice(),
-            [ModelMessage::System(_), ModelMessage::User(_), ModelMessage::ToolResult(result)]
-                if result.tool_name == "read_file"
+            [
+                ModelMessage::System(_),
+                ModelMessage::User(_),
+                ModelMessage::ToolCall(call),
+                ModelMessage::ToolResult(result),
+            ] if call.tool_name == "read_file"
+                    && call.id.0 == "call_openai_1"
+                    && call.input == serde_json::json!({ "path": "missing.txt" })
+                    && result.tool_name == "read_file"
                     && result.tool_call_id.0 == "call_openai_1"
                     && !result.success
                     && result.output_text.contains("path does not exist")

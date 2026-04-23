@@ -88,6 +88,7 @@ impl ContextManager for DefaultContextManager {
             request: ModelRequest {
                 messages: messages.clone(),
                 available_tools: available_tools.to_vec(),
+                previous_response_id: None,
             },
             message_count: messages.len(),
             available_tool_count: available_tools.len(),
