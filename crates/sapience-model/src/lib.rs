@@ -22,6 +22,8 @@ pub struct ModelRequest {
     pub messages: Vec<ModelMessage>,
     /// The tools currently available to the model.
     pub available_tools: Vec<ModelToolSpec>,
+    /// Previous Responses API response to continue from, when available.
+    pub previous_response_id: Option<String>,
 }
 
 /// A normalized message passed into the model layer.
@@ -33,6 +35,8 @@ pub enum ModelMessage {
     User(String),
     /// An assistant message produced earlier in the turn.
     Assistant(String),
+    /// A tool call produced by the model and returned as context for the next iteration.
+    ToolCall(ToolCall),
     /// A tool result made available for the next model iteration.
     ToolResult(ToolCallResult),
 }
@@ -51,6 +55,8 @@ pub struct ModelToolSpec {
 /// Events emitted by the model layer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ModelEvent {
+    /// A provider response id that can be used to continue a tool loop.
+    ResponseCreated(String),
     /// A streamed text delta.
     MessageDelta(String),
     /// A structured tool call request. This terminates the current model stream.
@@ -93,6 +99,7 @@ impl ModelClient for EchoModelClient {
                 ModelMessage::User(prompt) => Some(format!("sapience bootstrap reply: {prompt}")),
                 ModelMessage::System(_)
                 | ModelMessage::Assistant(_)
+                | ModelMessage::ToolCall(_)
                 | ModelMessage::ToolResult(_) => None,
             })
             .unwrap_or_else(|| "sapience bootstrap reply:".to_owned());
@@ -216,7 +223,7 @@ impl OpenAiModelClient {
             })
             .collect::<Vec<_>>();
 
-        serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.config.model,
             "input": request
                 .messages
@@ -226,7 +233,13 @@ impl OpenAiModelClient {
             "tools": tools,
             "parallel_tool_calls": false,
             "stream": true,
-        })
+        });
+
+        if let Some(previous_response_id) = request.previous_response_id {
+            body["previous_response_id"] = serde_json::Value::String(previous_response_id);
+        }
+
+        body
     }
 
     async fn execute_stream_request_once(
@@ -362,6 +375,14 @@ fn model_message_to_openai_input(message: ModelMessage) -> serde_json::Value {
         ModelMessage::Assistant(text) => serde_json::json!({
             "role": "assistant",
             "content": text,
+        }),
+        ModelMessage::ToolCall(call) => serde_json::json!({
+            "type": "function_call",
+            "call_id": call.id.0,
+            "name": call.tool_name,
+            "arguments": serde_json::to_string(&call.input)
+                .expect("tool call input should serialize"),
+            "status": "completed",
         }),
         ModelMessage::ToolResult(result) => serde_json::json!({
             "type": "function_call_output",
@@ -524,6 +545,7 @@ impl OpenAiStreamState {
             .unwrap_or("unknown");
 
         match event_type {
+            "response.created" => Ok(Self::handle_response_created(&payload)),
             "response.output_text.delta" => Ok(self.handle_output_text_delta(&payload)),
             "response.output_text.done" => {
                 self.completed_output_text = string_field(&payload, "text");
@@ -546,6 +568,14 @@ impl OpenAiStreamState {
             )])),
             _ => Ok(OpenAiStreamAction::Continue(Vec::new())),
         }
+    }
+
+    fn handle_response_created(payload: &serde_json::Value) -> OpenAiStreamAction {
+        let Some(response_id) = response_id_from_payload(payload) else {
+            return OpenAiStreamAction::Continue(Vec::new());
+        };
+
+        OpenAiStreamAction::Continue(vec![ModelEvent::ResponseCreated(response_id)])
     }
 
     fn handle_output_text_delta(&mut self, payload: &serde_json::Value) -> OpenAiStreamAction {
@@ -835,6 +865,14 @@ fn output_index(value: &serde_json::Value) -> Option<usize> {
         .and_then(|index| usize::try_from(index).ok())
 }
 
+fn response_id_from_payload(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("response")
+        .and_then(|response| response.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
 fn is_function_call_item(item: &serde_json::Value) -> bool {
     item.get("type")
         .and_then(serde_json::Value::as_str)
@@ -930,7 +968,7 @@ mod tests {
         response_to_model_events, take_sse_event,
     };
     use reqwest::StatusCode;
-    use sapience_protocol::{ToolCallId, ToolCallResult};
+    use sapience_protocol::{ToolCall, ToolCallId, ToolCallResult};
 
     fn model_events_from_sse_text(input: &str) -> Vec<ModelEvent> {
         let mut buffer = input.as_bytes().to_vec();
@@ -971,6 +1009,7 @@ mod tests {
                 ModelMessage::System("You are a coding agent.".to_owned()),
                 ModelMessage::User("Read src/lib.rs".to_owned()),
             ],
+            previous_response_id: None,
             available_tools: vec![ModelToolSpec {
                 name: "read_file".to_owned(),
                 description: "Read a file".to_owned(),
@@ -1008,6 +1047,11 @@ mod tests {
                 ModelMessage::System("You are a coding agent.".to_owned()),
                 ModelMessage::User("Read src/lib.rs".to_owned()),
                 ModelMessage::Assistant("I'll inspect the file first.".to_owned()),
+                ModelMessage::ToolCall(ToolCall {
+                    id: ToolCallId("call_123".to_owned()),
+                    tool_name: "read_file".to_owned(),
+                    input: serde_json::json!({ "path": "src/lib.rs" }),
+                }),
                 ModelMessage::ToolResult(ToolCallResult {
                     tool_call_id: ToolCallId("call_123".to_owned()),
                     tool_name: "read_file".to_owned(),
@@ -1016,6 +1060,7 @@ mod tests {
                     metadata: serde_json::json!({ "path": "src/lib.rs" }),
                 }),
             ],
+            previous_response_id: None,
             available_tools: vec![ModelToolSpec {
                 name: "read_file".to_owned(),
                 description: "Read a file".to_owned(),
@@ -1035,16 +1080,52 @@ mod tests {
         assert_eq!(body["input"][1]["role"], "user");
         assert_eq!(body["input"][2]["role"], "assistant");
         assert_eq!(body["input"][2]["content"], "I'll inspect the file first.");
-        assert_eq!(body["input"][3]["type"], "function_call_output");
+        assert_eq!(body["input"][3]["type"], "function_call");
         assert_eq!(body["input"][3]["call_id"], "call_123");
-        assert_eq!(body["input"][3]["output"], "1: fn main() {}");
+        assert_eq!(body["input"][3]["name"], "read_file");
+        assert_eq!(body["input"][3]["arguments"], r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(body["input"][4]["type"], "function_call_output");
+        assert_eq!(body["input"][4]["call_id"], "call_123");
+        assert_eq!(body["input"][4]["output"], "1: fn main() {}");
         assert_eq!(
             body["input"]
                 .as_array()
                 .expect("input should be an array")
                 .len(),
-            4
+            5
         );
+    }
+
+    #[test]
+    fn openai_request_body_can_continue_previous_response() {
+        let client = OpenAiModelClient::new(OpenAiConfig {
+            api_key: "test-key".to_owned(),
+            model: "gpt-5.4-mini".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+        })
+        .expect("client should build");
+
+        let body = client.build_request_body(ModelRequest {
+            messages: vec![ModelMessage::ToolResult(ToolCallResult {
+                tool_call_id: ToolCallId("call_123".to_owned()),
+                tool_name: "read_file".to_owned(),
+                success: true,
+                output_text: "1: fn main() {}".to_owned(),
+                metadata: serde_json::json!({ "path": "src/lib.rs" }),
+            })],
+            previous_response_id: Some("resp_123".to_owned()),
+            available_tools: Vec::new(),
+        });
+
+        assert_eq!(body["previous_response_id"], "resp_123");
+        assert_eq!(
+            body["input"]
+                .as_array()
+                .expect("input should be an array")
+                .len(),
+            1
+        );
+        assert_eq!(body["input"][0]["type"], "function_call_output");
     }
 
     #[test]
@@ -1176,6 +1257,31 @@ data: {"type":"response.completed","response":{"status":"completed","output":[]}
                 ModelEvent::MessageDelta("Hi".to_owned()),
                 ModelEvent::MessageDelta(" there".to_owned()),
                 ModelEvent::Completed("Hi there".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_events_parse_response_created_id() {
+        let events = model_events_from_sse_text(
+            r#"event: response.created
+data: {"type":"response.created","response":{"id":"resp_123","status":"in_progress"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Hi"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"status":"completed","output":[]}}
+
+"#,
+        );
+
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::ResponseCreated("resp_123".to_owned()),
+                ModelEvent::MessageDelta("Hi".to_owned()),
+                ModelEvent::Completed("Hi".to_owned()),
             ]
         );
     }
