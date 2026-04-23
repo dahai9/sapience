@@ -406,15 +406,19 @@ fn response_to_model_events(response: OpenAiResponse) -> Result<Vec<ModelEvent>>
         return Ok(events);
     }
 
-    let output_text = response
+    if let Some(output_text) = response
         .output_text
+        .as_deref()
         .filter(|text| !text.is_empty())
-        .ok_or_else(|| anyhow!("OpenAI response did not contain text or tool calls"))?;
+        .map(str::to_owned)
+    {
+        return Ok(vec![
+            ModelEvent::MessageDelta(output_text.clone()),
+            ModelEvent::Completed(output_text),
+        ]);
+    }
 
-    Ok(vec![
-        ModelEvent::MessageDelta(output_text.clone()),
-        ModelEvent::Completed(output_text),
-    ])
+    Ok(vec![ModelEvent::Failed(response.empty_output_message())])
 }
 
 fn extract_message_text(content: &[OpenAiMessageContent]) -> Option<String> {
@@ -433,9 +437,40 @@ fn extract_message_text(content: &[OpenAiMessageContent]) -> Option<String> {
 #[derive(Debug, Deserialize)]
 struct OpenAiResponse {
     #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
     output_text: Option<String>,
     #[serde(default)]
     output: Vec<OpenAiOutputItem>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+    #[serde(default)]
+    incomplete_details: Option<serde_json::Value>,
+}
+
+impl OpenAiResponse {
+    fn empty_output_message(&self) -> String {
+        use std::fmt::Write as _;
+
+        let status = self.status.as_deref().unwrap_or("unknown");
+        let mut message =
+            format!("OpenAI response did not contain text or tool calls (status={status})");
+
+        if let Some(error) = &self.error
+            && !error.is_null()
+        {
+            write!(&mut message, " error={error}").expect("writing to String should not fail");
+        }
+
+        if let Some(incomplete_details) = &self.incomplete_details
+            && !incomplete_details.is_null()
+        {
+            write!(&mut message, " incomplete_details={incomplete_details}")
+                .expect("writing to String should not fail");
+        }
+
+        message
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -647,6 +682,26 @@ mod tests {
                 ModelEvent::MessageDelta("Finished reading the file.".to_owned()),
                 ModelEvent::Completed("Finished reading the file.".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn response_reports_empty_output_as_model_failure() {
+        let response: OpenAiResponse = serde_json::from_value(serde_json::json!({
+            "id": "resp_empty",
+            "status": "completed",
+            "output": [],
+            "error": null,
+            "incomplete_details": null
+        }))
+        .expect("response should deserialize");
+
+        let events = response_to_model_events(response).expect("response should parse");
+        assert_eq!(
+            events,
+            vec![ModelEvent::Failed(
+                "OpenAI response did not contain text or tool calls (status=completed)".to_owned()
+            )]
         );
     }
 
