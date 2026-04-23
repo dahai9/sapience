@@ -48,6 +48,19 @@ async fn main() -> Result<()> {
                     session_id.0, turn_id.0, input.prompt
                 );
             }
+            TurnEvent::PromptBuilt {
+                turn_id,
+                message_count,
+                available_tool_count,
+                project_instruction_path,
+            } => {
+                let instruction_source =
+                    project_instruction_path.unwrap_or_else(|| "<none>".to_owned());
+                println!(
+                    "prompt built [{}]: messages={} tools={} instructions={instruction_source}",
+                    turn_id.0, message_count, available_tool_count
+                );
+            }
             TurnEvent::MessageDelta { turn_id, delta } => {
                 println!("delta [{}]: {delta}", turn_id.0);
             }
