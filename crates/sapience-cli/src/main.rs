@@ -6,13 +6,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
+use crossterm::cursor::MoveLeft;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
 use sapience_model::{ModelClient, OpenAiModelClient};
 use sapience_protocol::{SessionId, TurnEvent, UserInput};
 use sapience_runtime::{RunningTurn, Runtime, RuntimeSession};
 use sapience_tools::{ListFilesTool, ToolRegistry, register_swe_read_tools};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use unicode_width::UnicodeWidthChar;
 
 mod config;
 
@@ -158,10 +160,7 @@ fn read_repl_action(ctrl_c_state: &mut CtrlCState) -> Result<ReplAction> {
                 return Ok(ReplAction::Empty);
             }
             KeyCode::Backspace => {
-                if input.pop().is_some() {
-                    print!("\x08 \x08");
-                    io::stdout().flush()?;
-                }
+                erase_last_input_char(&mut input)?;
             }
             KeyCode::Char(ch) => {
                 if !key
@@ -176,6 +175,23 @@ fn read_repl_action(ctrl_c_state: &mut CtrlCState) -> Result<ReplAction> {
             _ => {}
         }
     }
+}
+
+fn erase_last_input_char(input: &mut String) -> Result<()> {
+    let Some(deleted) = input.pop() else {
+        return Ok(());
+    };
+
+    let width = char_display_width(deleted);
+    let mut stdout = io::stdout();
+    crossterm::execute!(stdout, MoveLeft(width), Clear(ClearType::UntilNewLine))?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn char_display_width(ch: char) -> u16 {
+    u16::try_from(UnicodeWidthChar::width(ch).unwrap_or(0).max(1))
+        .expect("single-character display width should fit in u16")
 }
 
 async fn print_running_turn(
@@ -407,7 +423,7 @@ impl EventPrinter {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplAction, parse_repl_action, prompt_from_args};
+    use super::{ReplAction, char_display_width, parse_repl_action, prompt_from_args};
 
     #[test]
     fn prompt_from_args_joins_all_cli_words() {
@@ -437,5 +453,11 @@ mod tests {
             parse_repl_action("explain this repo"),
             ReplAction::Prompt("explain this repo".to_owned())
         );
+    }
+
+    #[test]
+    fn char_display_width_handles_ascii_and_cjk() {
+        assert_eq!(char_display_width('a'), 1);
+        assert_eq!(char_display_width('你'), 2);
     }
 }
