@@ -235,6 +235,19 @@ ActiveTurn
 - event 应该足够支持日志回放
 - event 需要携带稳定 id，方便 CLI/TUI 以后定位同一次 tool call
 
+当前 workspace 已经开始落地这一层：
+
+- `TurnStarted`
+- `PromptBuilt`
+- `MessageDelta`
+- `ToolCallRequested`
+- `ToolCallStarted`
+- `ToolCallFinished`
+- `TurnCompleted`
+- `TurnFailed`
+
+其中 `PromptBuilt` 当前会在每次 model request 之前发出一次，而不是只在 turn 开头发一次。这样一轮 turn 内只要发生了 tool 回流，新的 prompt 组装也能被观察到。
+
 一个典型事件流应该像这样：
 
 ```text
@@ -277,6 +290,13 @@ pub trait ContextManager {
 ```
 
 这样以后无论是换 provider，还是增加摘要步骤，都不会把逻辑散落到 runtime 和 CLI 两边。
+
+当前 MVP 的最小落地可以先收敛为：
+
+- `DefaultContextManager` 固定读取 workspace root 下的 `AGENTS.md`
+- 将 `AGENTS.md` 内容并入 system prompt
+- 将 recent conversation、assistant 中途解释文本、tool results 统一纳入下一次 prompt 组装
+- 先不做历史压缩，只做明确、稳定、可观察的选择逻辑
 
 ## 7. 工具与安全边界
 
