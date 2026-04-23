@@ -60,6 +60,17 @@ pub enum TurnEvent {
         /// The user input being processed.
         input: UserInput,
     },
+    /// Indicates that the runtime built the next prompt bundle.
+    PromptBuilt {
+        /// The active turn identifier.
+        turn_id: TurnId,
+        /// The number of messages included in the prompt.
+        message_count: usize,
+        /// The number of tools exposed for this prompt.
+        available_tool_count: usize,
+        /// Relative path to project instructions included in the prompt, if any.
+        project_instruction_path: Option<String>,
+    },
     /// Emits a delta from the model.
     MessageDelta {
         /// The active turn identifier.
@@ -172,6 +183,31 @@ mod tests {
                 assert_eq!(input.prompt, "inspect the repo");
             }
             _ => panic!("expected turn started event"),
+        }
+    }
+
+    #[test]
+    fn prompt_built_exposes_context_fields() {
+        let event = TurnEvent::PromptBuilt {
+            turn_id: TurnId("turn-7".to_owned()),
+            message_count: 4,
+            available_tool_count: 3,
+            project_instruction_path: Some("AGENTS.md".to_owned()),
+        };
+
+        match event {
+            TurnEvent::PromptBuilt {
+                turn_id,
+                message_count,
+                available_tool_count,
+                project_instruction_path,
+            } => {
+                assert_eq!(turn_id.0, "turn-7");
+                assert_eq!(message_count, 4);
+                assert_eq!(available_tool_count, 3);
+                assert_eq!(project_instruction_path.as_deref(), Some("AGENTS.md"));
+            }
+            _ => panic!("expected prompt built event"),
         }
     }
 }
