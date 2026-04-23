@@ -38,7 +38,7 @@ pub struct DefaultContextManager {
 impl DefaultContextManager {
     /// Creates a context manager rooted in a specific workspace.
     #[must_use]
-    pub fn new(workspace_root: PathBuf) -> Self {
+    pub const fn new(workspace_root: PathBuf) -> Self {
         Self { workspace_root }
     }
 
@@ -46,24 +46,24 @@ impl DefaultContextManager {
         self.workspace_root.join("AGENTS.md")
     }
 
-    fn load_project_instructions(&self) -> Result<Option<(String, String)>> {
+    fn load_project_instructions(&self) -> Option<(String, String)> {
         let path = self.project_instruction_file();
         if !path.exists() {
-            return Ok(None);
+            return None;
         }
 
         let Ok(raw) = fs::read_to_string(&path) else {
-            return Ok(None);
+            return None;
         };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Ok(None);
+            return None;
         }
 
-        Ok(Some((
+        Some((
             relative_path_string(&path, &self.workspace_root),
             trimmed.to_owned(),
-        )))
+        ))
     }
 }
 
@@ -73,7 +73,7 @@ impl ContextManager for DefaultContextManager {
         conversation_messages: &[ModelMessage],
         available_tools: &[ModelToolSpec],
     ) -> Result<PromptBundle> {
-        let project_instructions = self.load_project_instructions()?;
+        let project_instructions = self.load_project_instructions();
         let system_message = build_system_message(
             project_instructions
                 .as_ref()
@@ -97,12 +97,14 @@ impl ContextManager for DefaultContextManager {
 }
 
 fn build_system_message(project_instructions: Option<&str>) -> String {
-    match project_instructions {
-        Some(instructions) => format!(
-            "{DEFAULT_SYSTEM_PROMPT}\n\nRepository instructions from AGENTS.md:\n{instructions}"
-        ),
-        None => DEFAULT_SYSTEM_PROMPT.to_owned(),
-    }
+    project_instructions.map_or_else(
+        || DEFAULT_SYSTEM_PROMPT.to_owned(),
+        |instructions| {
+            format!(
+                "{DEFAULT_SYSTEM_PROMPT}\n\nRepository instructions from AGENTS.md:\n{instructions}"
+            )
+        },
+    )
 }
 
 fn relative_path_string(path: &Path, workspace_root: &Path) -> String {
