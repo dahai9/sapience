@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
@@ -5,7 +6,7 @@ use async_trait::async_trait;
 
 use crate::shared::{
     SearchMatch, build_walker, collect_matches, read_utf8_file, relative_display_path,
-    resolve_workspace_path, workspace_root,
+    resolve_new_workspace_path, resolve_workspace_path, workspace_root,
 };
 use crate::{Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec};
 
@@ -20,6 +21,10 @@ pub struct ReadFileTool;
 /// Searches literal text within UTF-8 text files in the workspace.
 #[derive(Debug, Default)]
 pub struct SearchTextTool;
+
+/// Applies a Codex-style file patch within the workspace.
+#[derive(Debug, Default)]
+pub struct ApplyPatchTool;
 
 #[derive(Debug, serde::Deserialize)]
 struct ListFilesInput {
@@ -45,6 +50,11 @@ struct SearchTextInput {
     max_results: usize,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct ApplyPatchInput {
+    input: String,
+}
+
 fn default_path() -> String {
     ".".to_owned()
 }
@@ -66,6 +76,11 @@ pub fn register_codex_read_tools(registry: &mut ToolRegistry) {
     registry.register(ListFilesTool);
     registry.register(ReadFileTool);
     registry.register(SearchTextTool);
+}
+
+/// Registers the Codex-style edit tool.
+pub fn register_codex_edit_tools(registry: &mut ToolRegistry) {
+    registry.register(ApplyPatchTool);
 }
 
 #[async_trait]
@@ -319,6 +334,393 @@ impl Tool for SearchTextTool {
     }
 }
 
+#[async_trait]
+impl Tool for ApplyPatchTool {
+    fn name(&self) -> &'static str {
+        "apply_patch"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name(),
+            description: "Apply a Codex-style multi-file patch inside the workspace.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "string",
+                        "description": "Patch text beginning with *** Begin Patch and ending with *** End Patch.",
+                    }
+                },
+                "required": ["input"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn invoke(&self, ctx: ToolContext, input: serde_json::Value) -> Result<ToolResult> {
+        let input: ApplyPatchInput = serde_json::from_value(input)
+            .map_err(|error| anyhow!("invalid apply_patch input: {error}"))?;
+        let operations = parse_patch(&input.input)?;
+        if operations.is_empty() {
+            bail!("apply_patch requires at least one file operation");
+        }
+
+        let mut changed_files = Vec::new();
+        for operation in operations {
+            changed_files.push(apply_patch_operation(&ctx, operation)?);
+        }
+
+        let rendered_files = changed_files
+            .iter()
+            .map(|entry| {
+                let action = entry["action"].as_str().expect("action should be a string");
+                let path = entry["path"].as_str().expect("path should be a string");
+                entry["move_to"].as_str().map_or_else(
+                    || format!("{action}: {path}"),
+                    |move_to| format!("{action}: {path} -> {move_to}"),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        Ok(ToolResult {
+            success: true,
+            output_text: format!("Patch applied successfully.\n{}", rendered_files.join("\n")),
+            metadata: serde_json::json!({
+                "changed_files": changed_files,
+            }),
+        })
+    }
+}
+
+fn apply_patch_operation(
+    ctx: &ToolContext,
+    operation: PatchOperation,
+) -> Result<serde_json::Value> {
+    match operation {
+        PatchOperation::Add { path, lines } => apply_add_file(ctx, &path, &lines),
+        PatchOperation::Delete { path } => apply_delete_file(ctx, &path),
+        PatchOperation::Update {
+            path,
+            move_to,
+            hunks,
+        } => apply_update_file(ctx, &path, move_to.as_deref(), &hunks),
+    }
+}
+
+fn apply_add_file(ctx: &ToolContext, path: &str, lines: &[String]) -> Result<serde_json::Value> {
+    let (resolved_path, relative_path) = resolve_new_workspace_path(ctx, path)?;
+    if resolved_path.exists() {
+        bail!(
+            "add file target already exists: {}",
+            relative_display_path(&relative_path)
+        );
+    }
+    create_parent_dir(&resolved_path, &relative_path)?;
+    fs::write(&resolved_path, render_patch_lines(lines)).map_err(|error| {
+        anyhow!(
+            "failed to add file {}: {error}",
+            relative_display_path(&relative_path)
+        )
+    })?;
+
+    Ok(serde_json::json!({
+        "action": "add",
+        "path": relative_display_path(&relative_path),
+    }))
+}
+
+fn apply_delete_file(ctx: &ToolContext, path: &str) -> Result<serde_json::Value> {
+    let (resolved_path, relative_path) = resolve_workspace_path(ctx, path)?;
+    if !resolved_path.is_file() {
+        bail!(
+            "delete file target is not a file: {}",
+            relative_display_path(&relative_path)
+        );
+    }
+    fs::remove_file(&resolved_path).map_err(|error| {
+        anyhow!(
+            "failed to delete file {}: {error}",
+            relative_display_path(&relative_path)
+        )
+    })?;
+
+    Ok(serde_json::json!({
+        "action": "delete",
+        "path": relative_display_path(&relative_path),
+    }))
+}
+
+fn apply_update_file(
+    ctx: &ToolContext,
+    path: &str,
+    move_to: Option<&str>,
+    hunks: &[PatchHunk],
+) -> Result<serde_json::Value> {
+    let (resolved_path, relative_path) = resolve_workspace_path(ctx, path)?;
+    if !resolved_path.is_file() {
+        bail!(
+            "update file target is not a file: {}",
+            relative_display_path(&relative_path)
+        );
+    }
+
+    let display_path = relative_display_path(&relative_path);
+    let original = read_utf8_file(&resolved_path, &display_path)?;
+    let updated = apply_update_hunks(&display_path, &original, hunks)?;
+
+    if let Some(move_to) = move_to {
+        return move_updated_file(ctx, &resolved_path, &display_path, move_to, updated);
+    }
+
+    fs::write(&resolved_path, updated)
+        .map_err(|error| anyhow!("failed to update file {display_path}: {error}"))?;
+    Ok(serde_json::json!({
+        "action": "update",
+        "path": display_path,
+    }))
+}
+
+fn move_updated_file(
+    ctx: &ToolContext,
+    source_path: &Path,
+    source_display: &str,
+    move_to: &str,
+    content: String,
+) -> Result<serde_json::Value> {
+    let (target_path, target_relative) = resolve_new_workspace_path(ctx, move_to)?;
+    if target_path.exists() {
+        bail!(
+            "move target already exists: {}",
+            relative_display_path(&target_relative)
+        );
+    }
+    create_parent_dir(&target_path, &target_relative)?;
+    fs::write(&target_path, content).map_err(|error| {
+        anyhow!(
+            "failed to write moved file {}: {error}",
+            relative_display_path(&target_relative)
+        )
+    })?;
+    fs::remove_file(source_path)
+        .map_err(|error| anyhow!("failed to remove moved source {source_display}: {error}"))?;
+
+    Ok(serde_json::json!({
+        "action": "move",
+        "path": source_display,
+        "move_to": relative_display_path(&target_relative),
+    }))
+}
+
+fn create_parent_dir(path: &Path, relative_path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            anyhow!(
+                "failed to create parent directory for {}: {error}",
+                relative_display_path(relative_path)
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PatchOperation {
+    Add {
+        path: String,
+        lines: Vec<String>,
+    },
+    Delete {
+        path: String,
+    },
+    Update {
+        path: String,
+        move_to: Option<String>,
+        hunks: Vec<PatchHunk>,
+    },
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct PatchHunk {
+    lines: Vec<PatchLine>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PatchLine {
+    Context(String),
+    Delete(String),
+    Add(String),
+}
+
+fn parse_patch(input: &str) -> Result<Vec<PatchOperation>> {
+    let lines = input.lines().collect::<Vec<_>>();
+    if lines.first() != Some(&"*** Begin Patch") {
+        bail!("apply_patch input must start with *** Begin Patch");
+    }
+    if lines.last() != Some(&"*** End Patch") {
+        bail!("apply_patch input must end with *** End Patch");
+    }
+
+    let mut operations = Vec::new();
+    let mut index = 1;
+    while index < lines.len() - 1 {
+        let line = lines[index];
+        if let Some(path) = line.strip_prefix("*** Add File: ") {
+            index += 1;
+            let mut added_lines = Vec::new();
+            while index < lines.len() - 1 && !is_file_operation_header(lines[index]) {
+                let Some(content) = lines[index].strip_prefix('+') else {
+                    bail!("add file lines must start with +");
+                };
+                added_lines.push(content.to_owned());
+                index += 1;
+            }
+            operations.push(PatchOperation::Add {
+                path: path.to_owned(),
+                lines: added_lines,
+            });
+        } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
+            operations.push(PatchOperation::Delete {
+                path: path.to_owned(),
+            });
+            index += 1;
+        } else if let Some(path) = line.strip_prefix("*** Update File: ") {
+            index += 1;
+            let mut move_to = None;
+            if index < lines.len() - 1
+                && let Some(target) = lines[index].strip_prefix("*** Move to: ")
+            {
+                move_to = Some(target.to_owned());
+                index += 1;
+            }
+
+            let mut hunks = Vec::new();
+            while index < lines.len() - 1 && !is_file_operation_header(lines[index]) {
+                if !lines[index].starts_with("@@") {
+                    bail!("update hunks must start with @@");
+                }
+                index += 1;
+                let mut hunk_lines = Vec::new();
+                while index < lines.len() - 1
+                    && !lines[index].starts_with("@@")
+                    && !is_file_operation_header(lines[index])
+                {
+                    match lines[index] {
+                        "*** End of File" => {}
+                        hunk_line => {
+                            if hunk_line.is_empty() {
+                                bail!("update hunk lines must start with space, -, or +");
+                            }
+                            let (prefix, text) = hunk_line.split_at(1);
+                            let patch_line = match prefix {
+                                " " => PatchLine::Context(text.to_owned()),
+                                "-" => PatchLine::Delete(text.to_owned()),
+                                "+" => PatchLine::Add(text.to_owned()),
+                                _ => bail!("update hunk lines must start with space, -, or +"),
+                            };
+                            hunk_lines.push(patch_line);
+                        }
+                    }
+                    index += 1;
+                }
+                hunks.push(PatchHunk { lines: hunk_lines });
+            }
+
+            operations.push(PatchOperation::Update {
+                path: path.to_owned(),
+                move_to,
+                hunks,
+            });
+        } else {
+            bail!("unsupported patch operation: {line}");
+        }
+    }
+
+    Ok(operations)
+}
+
+fn is_file_operation_header(line: &str) -> bool {
+    line.starts_with("*** Add File: ")
+        || line.starts_with("*** Delete File: ")
+        || line.starts_with("*** Update File: ")
+}
+
+fn render_patch_lines(lines: &[String]) -> String {
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
+}
+
+fn apply_update_hunks(path: &str, original: &str, hunks: &[PatchHunk]) -> Result<String> {
+    let mut lines = split_edit_lines(original);
+    let had_final_newline = original.ends_with('\n');
+    let mut search_start = 0;
+
+    for hunk in hunks {
+        let old_lines = hunk
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                PatchLine::Context(text) | PatchLine::Delete(text) => Some(text.clone()),
+                PatchLine::Add(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let new_lines = hunk
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                PatchLine::Context(text) | PatchLine::Add(text) => Some(text.clone()),
+                PatchLine::Delete(_) => None,
+            })
+            .collect::<Vec<_>>();
+
+        let Some(position) = find_subsequence(&lines, &old_lines, search_start) else {
+            bail!("failed to locate update hunk in {path}");
+        };
+        lines.splice(position..position + old_lines.len(), new_lines.clone());
+        search_start = position + new_lines.len();
+    }
+
+    Ok(join_edit_lines(&lines, had_final_newline))
+}
+
+fn split_edit_lines(content: &str) -> Vec<String> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lines = content
+        .split('\n')
+        .map(std::borrow::ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if content.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+}
+
+fn join_edit_lines(lines: &[String], final_newline: bool) -> String {
+    let mut content = lines.join("\n");
+    if final_newline && !content.is_empty() {
+        content.push('\n');
+    }
+    content
+}
+
+fn find_subsequence(lines: &[String], needle: &[String], start: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(start.min(lines.len()));
+    }
+    if needle.len() > lines.len() || start > lines.len() - needle.len() {
+        return None;
+    }
+
+    (start..=lines.len() - needle.len())
+        .find(|position| lines[*position..*position + needle.len()] == *needle)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -326,7 +728,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{ListFilesTool, ReadFileTool, SearchTextTool};
+    use super::{ApplyPatchTool, ListFilesTool, ReadFileTool, SearchTextTool};
     use crate::{Tool, ToolContext};
 
     fn context(root: &Path) -> ToolContext {
@@ -444,6 +846,76 @@ mod tests {
             )
             .await
             .expect_err("search_text should reject escaping paths");
+
+        assert!(error.to_string().contains("escapes workspace root"));
+    }
+
+    #[tokio::test]
+    async fn apply_patch_adds_updates_moves_and_deletes_files() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let root = tempdir.path();
+        fs::create_dir(root.join("src")).expect("src dir should be created");
+        fs::write(root.join("src/lib.rs"), "alpha\nbeta\ngamma\n")
+            .expect("source file should be written");
+        fs::write(root.join("obsolete.txt"), "old\n").expect("obsolete file should be written");
+
+        let patch = r"*** Begin Patch
+*** Add File: src/new.rs
++pub fn added() {}
+*** Update File: src/lib.rs
+@@
+ alpha
+-beta
++beta changed
+ gamma
+*** Update File: src/new.rs
+*** Move to: src/moved.rs
+@@
+-pub fn added() {}
++pub fn moved() {}
+*** Delete File: obsolete.txt
+*** End Patch";
+
+        let result = ApplyPatchTool
+            .invoke(context(root), serde_json::json!({ "input": patch }))
+            .await
+            .expect("apply_patch should succeed");
+
+        assert!(result.output_text.contains("add: src/new.rs"));
+        assert!(result.output_text.contains("update: src/lib.rs"));
+        assert!(
+            result
+                .output_text
+                .contains("move: src/new.rs -> src/moved.rs")
+        );
+        assert!(result.output_text.contains("delete: obsolete.txt"));
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).expect("updated file should be readable"),
+            "alpha\nbeta changed\ngamma\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/moved.rs")).expect("moved file should be readable"),
+            "pub fn moved() {}\n"
+        );
+        assert!(!root.join("src/new.rs").exists());
+        assert!(!root.join("obsolete.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rejects_paths_that_escape_workspace() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let patch = r"*** Begin Patch
+*** Add File: ../outside.txt
++nope
+*** End Patch";
+
+        let error = ApplyPatchTool
+            .invoke(
+                context(tempdir.path()),
+                serde_json::json!({ "input": patch }),
+            )
+            .await
+            .expect_err("apply_patch should reject escaping paths");
 
         assert!(error.to_string().contains("escapes workspace root"));
     }

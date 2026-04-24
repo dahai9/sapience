@@ -10,10 +10,13 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 
-pub use codex::{ListFilesTool, ReadFileTool, SearchTextTool, register_codex_read_tools};
+pub use codex::{
+    ApplyPatchTool, ListFilesTool, ReadFileTool, SearchTextTool, register_codex_edit_tools,
+    register_codex_read_tools,
+};
 pub use swe::{
-    FindFileTool, GotoTool, OpenTool, ScrollDownTool, ScrollUpTool, SearchDirTool, SearchFileTool,
-    register_swe_read_tools,
+    EditTool, FindFileTool, GotoTool, OpenTool, ScrollDownTool, ScrollUpTool, SearchDirTool,
+    SearchFileTool, register_swe_edit_tools, register_swe_read_tools,
 };
 
 /// Describes a tool that can be exposed to the runtime.
