@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
@@ -39,6 +40,10 @@ pub struct ScrollDownTool;
 #[derive(Debug, Default)]
 pub struct ScrollUpTool;
 
+/// Replaces a line range in the currently open file.
+#[derive(Debug, Default)]
+pub struct EditTool;
+
 #[derive(Debug, serde::Deserialize)]
 struct FindFileInput {
     file_name: String,
@@ -72,6 +77,13 @@ struct GotoInput {
     line_number: usize,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct EditInput {
+    start_line: usize,
+    end_line: usize,
+    replacement: String,
+}
+
 /// Registers the SWE-agent-style read-only tools.
 pub fn register_swe_read_tools(registry: &mut ToolRegistry) {
     registry.register(FindFileTool);
@@ -81,6 +93,11 @@ pub fn register_swe_read_tools(registry: &mut ToolRegistry) {
     registry.register(GotoTool);
     registry.register(ScrollDownTool);
     registry.register(ScrollUpTool);
+}
+
+/// Registers the SWE-agent-style edit tool.
+pub fn register_swe_edit_tools(registry: &mut ToolRegistry) {
+    registry.register(EditTool);
 }
 
 #[async_trait]
@@ -481,6 +498,89 @@ impl Tool for ScrollUpTool {
     }
 }
 
+#[async_trait]
+impl Tool for EditTool {
+    fn name(&self) -> &'static str {
+        "edit"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name(),
+            description: "Replace a 1-based inclusive line range in the currently open file, then show the updated viewer window.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "start_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "First 1-based line to replace in the open file.",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Last 1-based line to replace in the open file.",
+                    },
+                    "replacement": {
+                        "type": "string",
+                        "description": "Replacement text for the selected line range.",
+                    }
+                },
+                "required": ["start_line", "end_line", "replacement"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn invoke(&self, ctx: ToolContext, input: serde_json::Value) -> Result<ToolResult> {
+        let input: EditInput = serde_json::from_value(input)
+            .map_err(|error| anyhow!("invalid edit input: {error}"))?;
+        if input.start_line == 0 {
+            bail!("edit start_line must be at least 1");
+        }
+        if input.end_line < input.start_line {
+            bail!("edit end_line must be greater than or equal to start_line");
+        }
+
+        let relative_path = current_open_file_path(&ctx)?;
+        let file_display = relative_display_path(&relative_path);
+        let (resolved_path, _) = resolve_workspace_path(&ctx, &file_display)?;
+        if !resolved_path.is_file() {
+            bail!("edit target is not a file: {file_display}");
+        }
+
+        let original = read_utf8_file(&resolved_path, &file_display)?;
+        let final_newline = original.ends_with('\n');
+        let mut lines = split_edit_lines(&original);
+        if input.end_line > lines.len() {
+            bail!(
+                "edit line range {}-{} exceeds file length {}",
+                input.start_line,
+                input.end_line,
+                lines.len()
+            );
+        }
+
+        let replacement_lines = split_edit_lines(&input.replacement);
+        let start_index = input.start_line - 1;
+        lines.splice(start_index..input.end_line, replacement_lines);
+        fs::write(&resolved_path, join_edit_lines(&lines, final_newline))
+            .map_err(|error| anyhow!("failed to edit file {file_display}: {error}"))?;
+
+        let total_lines = lines.len();
+        let start_line = window_start_for_line(input.start_line, total_lines);
+        ctx.update_viewer_state(|state| {
+            let Some(open_file) = state.open_file.as_mut() else {
+                return Err(anyhow!("edit requires an open file"));
+            };
+            open_file.window_start = start_line;
+            Ok(())
+        })??;
+
+        render_open_file(&ctx)
+    }
+}
+
 fn resolve_directory_arg(ctx: &ToolContext, dir: Option<&str>) -> Result<PathBuf> {
     if let Some(dir) = dir {
         let (_, relative_path) = resolve_workspace_path(ctx, dir)?;
@@ -507,6 +607,29 @@ fn update_directory_from_path(ctx: &ToolContext, relative_path: &Path) -> Result
         state.current_dir = next_dir;
     })?;
     Ok(())
+}
+
+fn split_edit_lines(content: &str) -> Vec<String> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lines = content
+        .split('\n')
+        .map(std::borrow::ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if content.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+}
+
+fn join_edit_lines(lines: &[String], final_newline: bool) -> String {
+    let mut content = lines.join("\n");
+    if final_newline && !content.is_empty() {
+        content.push('\n');
+    }
+    content
 }
 
 fn parent_relative_dir(relative_path: &Path) -> PathBuf {
@@ -759,7 +882,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        FindFileTool, GotoTool, OpenTool, ScrollDownTool, ScrollUpTool, SearchDirTool,
+        EditTool, FindFileTool, GotoTool, OpenTool, ScrollDownTool, ScrollUpTool, SearchDirTool,
         SearchFileTool,
     };
     use crate::{Tool, ToolContext};
@@ -973,5 +1096,67 @@ mod tests {
         assert_eq!(result.metadata["start_line"], 100);
         assert!(result.output_text.contains("150: line-150"));
         assert!(result.output_text.contains("(99 lines above)"));
+    }
+
+    #[tokio::test]
+    async fn edit_replaces_line_range_in_current_open_file_and_rerenders() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let root = tempdir.path();
+        fs::create_dir(root.join("src")).expect("src dir should be created");
+        fs::write(root.join("src/lib.rs"), "first\nsecond\nthird\n")
+            .expect("file should be written");
+
+        let ctx = context(root);
+        OpenTool
+            .invoke(ctx.clone(), serde_json::json!({ "path": "src/lib.rs" }))
+            .await
+            .expect("open should succeed");
+
+        let result = EditTool
+            .invoke(
+                ctx,
+                serde_json::json!({
+                    "start_line": 2,
+                    "end_line": 2,
+                    "replacement": "inserted-a\ninserted-b",
+                }),
+            )
+            .await
+            .expect("edit should succeed");
+
+        assert!(result.output_text.contains("2: inserted-a"));
+        assert!(result.output_text.contains("3: inserted-b"));
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).expect("edited file should be readable"),
+            "first\ninserted-a\ninserted-b\nthird\n"
+        );
+        assert_eq!(result.metadata["path"], "src/lib.rs");
+    }
+
+    #[tokio::test]
+    async fn edit_requires_valid_line_range() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let root = tempdir.path();
+        fs::write(root.join("file.txt"), "only\n").expect("file should be written");
+
+        let ctx = context(root);
+        OpenTool
+            .invoke(ctx.clone(), serde_json::json!({ "path": "file.txt" }))
+            .await
+            .expect("open should succeed");
+
+        let error = EditTool
+            .invoke(
+                ctx,
+                serde_json::json!({
+                    "start_line": 2,
+                    "end_line": 2,
+                    "replacement": "nope",
+                }),
+            )
+            .await
+            .expect_err("edit should reject out-of-range edits");
+
+        assert!(error.to_string().contains("exceeds file length"));
     }
 }
