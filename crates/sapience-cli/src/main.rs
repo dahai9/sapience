@@ -12,13 +12,16 @@ use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
 use sapience_model::{ModelClient, OpenAiModelClient};
 use sapience_protocol::{SessionId, TurnEvent, UserInput};
 use sapience_runtime::{RunningTurn, Runtime, RuntimeSession};
-use sapience_tools::{ListFilesTool, ToolRegistry, register_swe_read_tools};
+use sapience_tools::{
+    ToolRegistry, register_codex_edit_tools, register_codex_read_tools, register_swe_edit_tools,
+    register_swe_read_tools,
+};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use unicode_width::UnicodeWidthChar;
 
 mod config;
 
-use crate::config::{AppConfig, ModelProvider};
+use crate::config::{AppConfig, ModelProvider, Toolset};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -35,9 +38,7 @@ async fn main() -> Result<()> {
 
 fn build_runtime(workspace_root: PathBuf) -> Result<Runtime<Box<dyn ModelClient>>> {
     let config = AppConfig::load()?;
-    let mut tool_registry = ToolRegistry::new();
-    tool_registry.register(ListFilesTool);
-    register_swe_read_tools(&mut tool_registry);
+    let tool_registry = build_tool_registry(config.tools.toolset);
     let model_client: Box<dyn ModelClient> = match config
         .model
         .provider
@@ -47,6 +48,21 @@ fn build_runtime(workspace_root: PathBuf) -> Result<Runtime<Box<dyn ModelClient>
     };
 
     Ok(Runtime::new(model_client, tool_registry, workspace_root))
+}
+
+fn build_tool_registry(toolset: Toolset) -> ToolRegistry {
+    let mut tool_registry = ToolRegistry::new();
+    match toolset {
+        Toolset::Codex => {
+            register_codex_read_tools(&mut tool_registry);
+            register_codex_edit_tools(&mut tool_registry);
+        }
+        Toolset::Swe => {
+            register_swe_read_tools(&mut tool_registry);
+            register_swe_edit_tools(&mut tool_registry);
+        }
+    }
+    tool_registry
 }
 
 async fn run_single_turn(runtime: &Runtime<Box<dyn ModelClient>>, prompt: String) -> Result<()> {
@@ -423,7 +439,10 @@ impl EventPrinter {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplAction, char_display_width, parse_repl_action, prompt_from_args};
+    use super::{
+        ReplAction, build_tool_registry, char_display_width, parse_repl_action, prompt_from_args,
+    };
+    use crate::config::Toolset;
 
     #[test]
     fn prompt_from_args_joins_all_cli_words() {
@@ -459,5 +478,44 @@ mod tests {
     fn char_display_width_handles_ascii_and_cjk() {
         assert_eq!(char_display_width('a'), 1);
         assert_eq!(char_display_width('你'), 2);
+    }
+
+    #[test]
+    fn tool_registry_uses_codex_toolset_when_configured() {
+        let registry = build_tool_registry(Toolset::Codex);
+        let names = registry
+            .specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            names,
+            vec!["list_files", "read_file", "search_text", "apply_patch"]
+        );
+    }
+
+    #[test]
+    fn tool_registry_uses_swe_toolset_when_configured() {
+        let registry = build_tool_registry(Toolset::Swe);
+        let names = registry
+            .specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            names,
+            vec![
+                "find_file",
+                "search_file",
+                "search_dir",
+                "open",
+                "goto",
+                "scroll_down",
+                "scroll_up",
+                "edit"
+            ]
+        );
     }
 }

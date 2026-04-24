@@ -103,11 +103,21 @@ Example:
 [model]
 provider = "openai"
 
+[tools]
+toolset = "swe"
+
 [openai]
 api_key = "sk-..."
 model = "gpt-5.4-mini"
 base_url = "https://api.openai.com/v1"
 ```
+
+`tools.toolset` selects one built-in tool interface:
+
+- `"swe"`: exposes SWE-agent-style navigation and edit tools: `find_file`, `search_file`, `search_dir`, `open`, `goto`, `scroll_down`, `scroll_up`, and `edit`.
+- `"codex"`: exposes Codex-style workspace tools: `list_files`, `read_file`, `search_text`, and `apply_patch`.
+
+If omitted, `tools.toolset` defaults to `"swe"`.
 
 Environment variables still override file-backed OpenAI settings:
 

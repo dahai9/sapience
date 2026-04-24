@@ -15,6 +15,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub model: ModelConfig,
     #[serde(default)]
+    pub tools: ToolsConfig,
+    #[serde(default)]
     pub openai: OpenAiFileConfig,
 }
 
@@ -65,6 +67,23 @@ impl AppConfig {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
 pub struct ModelConfig {
     pub provider: Option<ModelProvider>,
+}
+
+/// Tool selection settings.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+pub struct ToolsConfig {
+    #[serde(default)]
+    pub toolset: Toolset,
+}
+
+/// Supported built-in toolsets.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+pub enum Toolset {
+    #[serde(rename = "swe", alias = "swe_agent", alias = "swe-agent")]
+    #[default]
+    Swe,
+    #[serde(rename = "codex")]
+    Codex,
 }
 
 /// Supported model providers.
@@ -143,7 +162,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{AppConfig, ModelProvider};
+    use super::{AppConfig, ModelProvider, Toolset};
 
     #[test]
     fn load_defaults_without_config_file_fails() {
@@ -169,6 +188,9 @@ mod tests {
 [model]
 provider = "openai"
 
+[tools]
+toolset = "codex"
+
 [openai]
 api_key = "test-key"
 model = "gpt-5.4"
@@ -180,9 +202,32 @@ base_url = "https://example.com/v1"
         let config = AppConfig::load_from_home_dir(tempdir.path()).expect("config should load");
 
         assert_eq!(config.model.provider, Some(ModelProvider::OpenAi));
+        assert_eq!(config.tools.toolset, Toolset::Codex);
         assert_eq!(config.openai.api_key.as_deref(), Some("test-key"));
         assert_eq!(config.openai.model, "gpt-5.4");
         assert_eq!(config.openai.base_url, "https://example.com/v1");
+    }
+
+    #[test]
+    fn tools_default_to_swe_toolset() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let config_dir = tempdir.path().join(super::CONFIG_DIR_NAME);
+        fs::create_dir_all(&config_dir).expect("config dir should be created");
+        fs::write(
+            config_dir.join(super::CONFIG_FILE_NAME),
+            r#"
+[model]
+provider = "openai"
+
+[openai]
+api_key = "test-key"
+"#,
+        )
+        .expect("config should be written");
+
+        let config = AppConfig::load_from_home_dir(tempdir.path()).expect("config should load");
+
+        assert_eq!(config.tools.toolset, Toolset::Swe);
     }
 
     #[test]
