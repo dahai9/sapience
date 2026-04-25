@@ -10,7 +10,7 @@ use crate::shared::{
     SWE_MAX_MATCHES, SWE_VIEW_WINDOW_SIZE, SearchMatch, build_walker, collect_matches,
     read_utf8_file, relative_display_path, resolve_workspace_path, workspace_root,
 };
-use crate::{OpenFileState, Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec};
+use crate::{ListFilesTool, OpenFileState, Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec};
 
 /// Finds files by name within the workspace.
 #[derive(Debug, Default)]
@@ -93,6 +93,7 @@ pub fn register_swe_read_tools(registry: &mut ToolRegistry) {
     registry.register(GotoTool);
     registry.register(ScrollDownTool);
     registry.register(ScrollUpTool);
+    registry.register(ListFilesTool);
 }
 
 /// Registers the SWE-agent-style edit tool.

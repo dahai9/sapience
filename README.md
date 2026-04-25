@@ -106,6 +106,9 @@ provider = "openai"
 [tools]
 toolset = "swe"
 
+[runtime]
+log_request = false
+
 [openai]
 api_key = "sk-..."
 model = "gpt-5.4-mini"
@@ -118,6 +121,11 @@ base_url = "https://api.openai.com/v1"
 - `"codex"`: exposes Codex-style workspace tools: `list_files`, `read_file`, `search_text`, and `apply_patch`.
 
 If omitted, `tools.toolset` defaults to `"swe"`.
+
+Set `runtime.log_request = true` to append each model API request to
+`~/.minicodex/requests.jsonl` as a pretty-printed JSON object. Relative
+`runtime.request_log_path` values are resolved under `~/.minicodex`; absolute paths are
+used as-is.
 
 Environment variables still override file-backed OpenAI settings:
 

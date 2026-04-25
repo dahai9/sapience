@@ -5,13 +5,13 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use crossterm::cursor::MoveLeft;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
 use sapience_model::{ModelClient, OpenAiModelClient};
 use sapience_protocol::{SessionId, TurnEvent, UserInput};
-use sapience_runtime::{RunningTurn, Runtime, RuntimeSession};
+use sapience_runtime::{RunningTurn, Runtime, RuntimeOptions, RuntimeSession};
 use sapience_tools::{
     ToolRegistry, register_codex_edit_tools, register_codex_read_tools, register_swe_edit_tools,
     register_swe_read_tools,
@@ -25,8 +25,9 @@ use crate::config::{AppConfig, ModelProvider, Toolset};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let prompt = prompt_from_args(env::args().skip(1));
-    let workspace_root = env::current_dir()?;
+    let cli_args = parse_cli_args(env::args().skip(1))?;
+    let prompt = cli_args.prompt;
+    let workspace_root = resolve_workspace_root(cli_args.workspace)?;
     let runtime = build_runtime(workspace_root)?;
 
     if prompt.trim().is_empty() {
@@ -39,6 +40,7 @@ async fn main() -> Result<()> {
 fn build_runtime(workspace_root: PathBuf) -> Result<Runtime<Box<dyn ModelClient>>> {
     let config = AppConfig::load()?;
     let tool_registry = build_tool_registry(config.tools.toolset);
+    let request_log_path = config.runtime.resolve_request_log_path()?;
     let model_client: Box<dyn ModelClient> = match config
         .model
         .provider
@@ -47,7 +49,12 @@ fn build_runtime(workspace_root: PathBuf) -> Result<Runtime<Box<dyn ModelClient>
         ModelProvider::OpenAi => Box::new(OpenAiModelClient::new(config.openai.resolve())?),
     };
 
-    Ok(Runtime::new(model_client, tool_registry, workspace_root))
+    Ok(Runtime::new_with_options(
+        model_client,
+        tool_registry,
+        workspace_root,
+        RuntimeOptions { request_log_path },
+    ))
 }
 
 fn build_tool_registry(toolset: Toolset) -> ToolRegistry {
@@ -63,6 +70,72 @@ fn build_tool_registry(toolset: Toolset) -> ToolRegistry {
         }
     }
     tool_registry
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct CliArgs {
+    workspace: Option<PathBuf>,
+    prompt: String,
+}
+
+fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<CliArgs> {
+    let mut args = args.into_iter().peekable();
+    let mut workspace = None;
+    let mut prompt_args = Vec::new();
+
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            prompt_args.extend(args);
+            break;
+        }
+
+        if let Some(value) = arg.strip_prefix("--workspace=") {
+            if value.is_empty() {
+                bail!("--workspace requires a path");
+            }
+            workspace = Some(PathBuf::from(value));
+            continue;
+        }
+
+        if arg == "--workspace" {
+            let Some(value) = args.next() else {
+                bail!("--workspace requires a path");
+            };
+            if value.is_empty() {
+                bail!("--workspace requires a path");
+            }
+            workspace = Some(PathBuf::from(value));
+            continue;
+        }
+
+        prompt_args.push(arg);
+        prompt_args.extend(args);
+        break;
+    }
+
+    Ok(CliArgs {
+        workspace,
+        prompt: prompt_from_args(prompt_args),
+    })
+}
+
+fn resolve_workspace_root(workspace: Option<PathBuf>) -> Result<PathBuf> {
+    let workspace = workspace.map_or_else(env::current_dir, Ok)?;
+    let workspace = if workspace.is_absolute() {
+        workspace
+    } else {
+        env::current_dir()?.join(workspace)
+    };
+    let workspace = workspace.canonicalize().with_context(|| {
+        format!(
+            "failed to resolve workspace directory {}",
+            workspace.display()
+        )
+    })?;
+    if !workspace.is_dir() {
+        bail!("workspace is not a directory: {}", workspace.display());
+    }
+    Ok(workspace)
 }
 
 async fn run_single_turn(runtime: &Runtime<Box<dyn ModelClient>>, prompt: String) -> Result<()> {
@@ -440,9 +513,11 @@ impl EventPrinter {
 #[cfg(test)]
 mod tests {
     use super::{
-        ReplAction, build_tool_registry, char_display_width, parse_repl_action, prompt_from_args,
+        CliArgs, ReplAction, build_tool_registry, char_display_width, parse_cli_args,
+        parse_repl_action, prompt_from_args, resolve_workspace_root,
     };
     use crate::config::Toolset;
+    use tempfile::tempdir;
 
     #[test]
     fn prompt_from_args_joins_all_cli_words() {
@@ -453,6 +528,76 @@ mod tests {
         );
 
         assert_eq!(prompt, "explore the workspace,tell me the spec");
+    }
+
+    #[test]
+    fn parse_cli_args_accepts_workspace_before_prompt() {
+        let args = parse_cli_args(
+            ["--workspace", "repo", "explore", "the", "workspace"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("args should parse");
+
+        assert_eq!(
+            args,
+            CliArgs {
+                workspace: Some("repo".into()),
+                prompt: "explore the workspace".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_cli_args_accepts_equals_workspace_and_separator() {
+        let args = parse_cli_args(
+            ["--workspace=repo", "--", "--workspace", "is", "prompt"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("args should parse");
+
+        assert_eq!(
+            args,
+            CliArgs {
+                workspace: Some("repo".into()),
+                prompt: "--workspace is prompt".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_cli_args_keeps_workspace_like_text_after_prompt_starts() {
+        let args = parse_cli_args(
+            ["explain", "--workspace", "flag"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("args should parse");
+
+        assert_eq!(
+            args,
+            CliArgs {
+                workspace: None,
+                prompt: "explain --workspace flag".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_root_canonicalizes_configured_directory() {
+        let tempdir = tempdir().expect("tempdir should be created");
+
+        let workspace = resolve_workspace_root(Some(tempdir.path().to_path_buf()))
+            .expect("workspace should resolve");
+
+        assert_eq!(
+            workspace,
+            tempdir
+                .path()
+                .canonicalize()
+                .expect("tempdir should canonicalize")
+        );
     }
 
     #[test]
@@ -514,6 +659,7 @@ mod tests {
                 "goto",
                 "scroll_down",
                 "scroll_up",
+                "list_files",
                 "edit"
             ]
         );

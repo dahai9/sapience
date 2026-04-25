@@ -15,6 +15,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub model: ModelConfig,
     #[serde(default)]
+    pub runtime: RuntimeFileConfig,
+    #[serde(default)]
     pub tools: ToolsConfig,
     #[serde(default)]
     pub openai: OpenAiFileConfig,
@@ -56,6 +58,8 @@ impl AppConfig {
             )
         })?;
 
+        self.runtime.validate()?;
+
         if provider == ModelProvider::OpenAi {
             self.openai.clone().resolve().validate()?;
         }
@@ -67,6 +71,57 @@ impl AppConfig {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
 pub struct ModelConfig {
     pub provider: Option<ModelProvider>,
+}
+
+/// Runtime behavior settings for local CLI runs.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+pub struct RuntimeFileConfig {
+    #[serde(default)]
+    pub log_request: bool,
+    #[serde(default)]
+    pub request_log_path: Option<PathBuf>,
+}
+
+impl RuntimeFileConfig {
+    pub fn resolve_request_log_path(&self) -> Result<Option<PathBuf>> {
+        if !self.log_request {
+            return Ok(None);
+        }
+
+        let home_dir = env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME is not set, cannot resolve runtime.request_log_path")?;
+        Ok(self.request_log_path_from_config_dir(&config_dir_from(&home_dir)))
+    }
+
+    fn request_log_path_from_config_dir(&self, config_dir: &Path) -> Option<PathBuf> {
+        if !self.log_request {
+            return None;
+        }
+
+        let path = self
+            .request_log_path
+            .clone()
+            .unwrap_or_else(default_request_log_path);
+        Some(if path.is_absolute() {
+            path
+        } else {
+            config_dir.join(path)
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.log_request
+            && self
+                .request_log_path
+                .as_ref()
+                .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            anyhow::bail!("runtime.request_log_path must not be empty");
+        }
+
+        Ok(())
+    }
 }
 
 /// Tool selection settings.
@@ -152,17 +207,26 @@ fn default_openai_base_url() -> String {
     OpenAiConfig::with_defaults().base_url
 }
 
+fn default_request_log_path() -> PathBuf {
+    PathBuf::from("requests.jsonl")
+}
+
+fn config_dir_from(home_dir: &Path) -> PathBuf {
+    home_dir.join(CONFIG_DIR_NAME)
+}
+
 fn config_path_from(home_dir: &Path) -> PathBuf {
-    home_dir.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME)
+    config_dir_from(home_dir).join(CONFIG_FILE_NAME)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
 
     use tempfile::tempdir;
 
-    use super::{AppConfig, ModelProvider, Toolset};
+    use super::{AppConfig, ModelProvider, RuntimeFileConfig, Toolset};
 
     #[test]
     fn load_defaults_without_config_file_fails() {
@@ -191,6 +255,10 @@ provider = "openai"
 [tools]
 toolset = "codex"
 
+[runtime]
+log_request = true
+request_log_path = "api-requests.jsonl"
+
 [openai]
 api_key = "test-key"
 model = "gpt-5.4"
@@ -202,6 +270,11 @@ base_url = "https://example.com/v1"
         let config = AppConfig::load_from_home_dir(tempdir.path()).expect("config should load");
 
         assert_eq!(config.model.provider, Some(ModelProvider::OpenAi));
+        assert!(config.runtime.log_request);
+        assert_eq!(
+            config.runtime.request_log_path.as_deref(),
+            Some(std::path::Path::new("api-requests.jsonl"))
+        );
         assert_eq!(config.tools.toolset, Toolset::Codex);
         assert_eq!(config.openai.api_key.as_deref(), Some("test-key"));
         assert_eq!(config.openai.model, "gpt-5.4");
@@ -249,5 +322,35 @@ model = "gpt-5.4"
 
         assert_eq!(config.model.provider, Some(ModelProvider::OpenAi));
         assert_eq!(config.openai.api_key.as_deref(), Some("test-key"));
+    }
+
+    #[test]
+    fn runtime_request_logging_defaults_to_config_dir_jsonl() {
+        let config = RuntimeFileConfig {
+            log_request: true,
+            request_log_path: None,
+        };
+        let config_dir = std::path::Path::new("/home/example/.minicodex");
+
+        let path = config
+            .request_log_path_from_config_dir(config_dir)
+            .expect("path should resolve");
+
+        assert_eq!(path, config_dir.join("requests.jsonl"));
+    }
+
+    #[test]
+    fn runtime_request_logging_accepts_absolute_path() {
+        let config = RuntimeFileConfig {
+            log_request: true,
+            request_log_path: Some(PathBuf::from("/tmp/sapience-requests.jsonl")),
+        };
+        let config_dir = std::path::Path::new("/home/example/.minicodex");
+
+        let path = config
+            .request_log_path_from_config_dir(config_dir)
+            .expect("path should resolve");
+
+        assert_eq!(path, PathBuf::from("/tmp/sapience-requests.jsonl"));
     }
 }

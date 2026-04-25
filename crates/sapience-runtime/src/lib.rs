@@ -2,12 +2,15 @@
 
 mod context;
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
-use sapience_model::{ModelClient, ModelEvent, ModelMessage, ModelToolSpec};
+use sapience_model::{ModelClient, ModelEvent, ModelMessage, ModelRequest, ModelToolSpec};
 use sapience_protocol::{
     SessionId, ToolCall, ToolCallId, ToolCallResult, TurnEvent, TurnId, UserInput,
 };
@@ -32,7 +35,15 @@ pub struct Runtime<M> {
     model_client: Arc<M>,
     tool_registry: Arc<ToolRegistry>,
     workspace_root: PathBuf,
+    request_log_path: Option<PathBuf>,
     next_turn_ordinal: AtomicU64,
+}
+
+/// Optional runtime behavior toggles.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RuntimeOptions {
+    /// File that receives one pretty-printed normalized model request per API call.
+    pub request_log_path: Option<PathBuf>,
 }
 
 impl<M> Runtime<M>
@@ -42,10 +53,27 @@ where
     /// Creates a runtime instance rooted in a specific workspace.
     #[must_use]
     pub fn new(model_client: M, tool_registry: ToolRegistry, workspace_root: PathBuf) -> Self {
+        Self::new_with_options(
+            model_client,
+            tool_registry,
+            workspace_root,
+            RuntimeOptions::default(),
+        )
+    }
+
+    /// Creates a runtime instance with explicit runtime options.
+    #[must_use]
+    pub fn new_with_options(
+        model_client: M,
+        tool_registry: ToolRegistry,
+        workspace_root: PathBuf,
+        options: RuntimeOptions,
+    ) -> Self {
         Self {
             model_client: Arc::new(model_client),
             tool_registry: Arc::new(tool_registry),
             workspace_root,
+            request_log_path: options.request_log_path,
             next_turn_ordinal: AtomicU64::new(1),
         }
     }
@@ -57,6 +85,7 @@ where
             Arc::clone(&self.model_client),
             Arc::clone(&self.tool_registry),
             self.workspace_root.clone(),
+            self.request_log_path.clone(),
             session_id,
         )
     }
@@ -92,6 +121,7 @@ where
             conversation_messages,
             tool_context: ToolContext::new(self.workspace_root.clone()),
             session_state: None,
+            request_log_path: self.request_log_path.clone(),
             event_sender: sender,
         });
 
@@ -150,6 +180,7 @@ pub struct RuntimeSession<M> {
     model_client: Arc<M>,
     tool_registry: Arc<ToolRegistry>,
     workspace_root: PathBuf,
+    request_log_path: Option<PathBuf>,
     session_id: SessionId,
     next_turn_ordinal: AtomicU64,
     state: Arc<Mutex<RuntimeSessionState>>,
@@ -163,12 +194,14 @@ where
         model_client: Arc<M>,
         tool_registry: Arc<ToolRegistry>,
         workspace_root: PathBuf,
+        request_log_path: Option<PathBuf>,
         session_id: SessionId,
     ) -> Self {
         Self {
             model_client,
             tool_registry,
             workspace_root: workspace_root.clone(),
+            request_log_path,
             session_id,
             next_turn_ordinal: AtomicU64::new(1),
             state: Arc::new(Mutex::new(RuntimeSessionState::new(workspace_root))),
@@ -219,6 +252,7 @@ where
             conversation_messages,
             tool_context,
             session_state: Some(Arc::clone(&self.state)),
+            request_log_path: self.request_log_path.clone(),
             event_sender: sender,
         });
 
@@ -252,6 +286,7 @@ struct ActiveTurn<M> {
     tool_context: ToolContext,
     next_call_ordinal: u64,
     session_state: Option<Arc<Mutex<RuntimeSessionState>>>,
+    request_log_path: Option<PathBuf>,
     event_sender: mpsc::Sender<TurnEvent>,
 }
 
@@ -265,6 +300,7 @@ struct ActiveTurnInit<M> {
     conversation_messages: Vec<ModelMessage>,
     tool_context: ToolContext,
     session_state: Option<Arc<Mutex<RuntimeSessionState>>>,
+    request_log_path: Option<PathBuf>,
     event_sender: mpsc::Sender<TurnEvent>,
 }
 
@@ -297,6 +333,7 @@ where
             tool_context: init.tool_context,
             next_call_ordinal: 1,
             session_state: init.session_state,
+            request_log_path: init.request_log_path,
             event_sender: init.event_sender,
         }
     }
@@ -320,7 +357,9 @@ where
                 project_instruction_path: prompt.project_instruction_path.clone(),
             })
             .await?;
-            let mut model_stream = self.model_client.stream(prompt.request).await?;
+            let request = prompt.request;
+            self.log_request(&request)?;
+            let mut model_stream = self.model_client.stream(request).await?;
             let mut assistant_output = String::new();
             let mut saw_terminal_event = false;
 
@@ -380,6 +419,14 @@ where
 
         self.conversation_messages
             .push(ModelMessage::Assistant(std::mem::take(assistant_output)));
+    }
+
+    fn log_request(&self, request: &ModelRequest) -> Result<()> {
+        let Some(path) = &self.request_log_path else {
+            return Ok(());
+        };
+
+        append_request_log(path, &self.session_id, &self.turn_id, request)
     }
 
     async fn handle_tool_call(&mut self, call: ToolCall) -> Result<()> {
@@ -496,6 +543,75 @@ where
     }
 }
 
+fn append_request_log(
+    path: &Path,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+    request: &ModelRequest,
+) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let entry = serde_json::json!({
+        "session_id": session_id.0,
+        "turn_id": turn_id.0,
+        "message_count": request.messages.len(),
+        "available_tools": request
+            .available_tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        "messages": request
+            .messages
+            .iter()
+            .map(model_message_to_log_value)
+            .collect::<Vec<_>>(),
+    });
+
+    let should_separate_entries = fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0);
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    if should_separate_entries {
+        writeln!(file)?;
+    }
+    serde_json::to_writer_pretty(&mut file, &entry)?;
+    writeln!(file)?;
+    Ok(())
+}
+
+fn model_message_to_log_value(message: &ModelMessage) -> serde_json::Value {
+    match message {
+        ModelMessage::System(content) => serde_json::json!({
+            "role": "system",
+            "content": content,
+        }),
+        ModelMessage::User(content) => serde_json::json!({
+            "role": "user",
+            "content": content,
+        }),
+        ModelMessage::Assistant(content) => serde_json::json!({
+            "role": "assistant",
+            "content": content,
+        }),
+        ModelMessage::ToolCall(call) => serde_json::json!({
+            "type": "function_call",
+            "call_id": call.id.0,
+            "name": call.tool_name,
+            "content": call.input,
+        }),
+        ModelMessage::ToolResult(result) => serde_json::json!({
+            "type": "function_call_output",
+            "call_id": result.tool_call_id.0,
+            "name": result.tool_name,
+            "success": result.success,
+            "content": result.output_text,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -511,7 +627,7 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
-    use crate::Runtime;
+    use crate::{Runtime, RuntimeOptions};
 
     #[derive(Debug)]
     struct ScriptedModelClient {
@@ -825,6 +941,49 @@ mod tests {
                     && result.tool_call_id.0 == "call_openai_1"
                     && result.output_text == "1: hello\n2: world"
         ));
+    }
+
+    #[tokio::test]
+    async fn runtime_logs_each_model_request_when_configured() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let log_path = tempdir.path().join("requests.jsonl");
+        fs::write(tempdir.path().join("notes.txt"), "hello\nworld\n")
+            .expect("fixture should be written");
+        let model = ScriptedModelClient::new(vec![
+            vec![ModelEvent::ToolCallRequested(ToolCall {
+                id: ToolCallId("call_openai_1".to_owned()),
+                tool_name: "read_file".to_owned(),
+                input: serde_json::json!({ "path": "notes.txt" }),
+            })],
+            vec![ModelEvent::Completed("summarized".to_owned())],
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(ReadFileTool);
+        let runtime = Runtime::new_with_options(
+            model,
+            tools,
+            tempdir.path().to_path_buf(),
+            RuntimeOptions {
+                request_log_path: Some(log_path.clone()),
+            },
+        );
+
+        let _ = collect_events(&runtime).await;
+
+        let log = fs::read_to_string(log_path).expect("request log should be written");
+        let entries = log
+            .split("\n\n")
+            .filter(|entry| !entry.trim().is_empty())
+            .map(|entry| serde_json::from_str::<serde_json::Value>(entry).expect("valid json"))
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["turn_id"], "turn-1");
+        assert_eq!(entries[0]["messages"][1]["role"], "user");
+        assert_eq!(entries[0]["messages"][1]["content"], "inspect project");
+        assert_eq!(entries[1]["message_count"], 4);
+        assert_eq!(entries[1]["messages"][2]["type"], "function_call");
+        assert_eq!(entries[1]["messages"][3]["type"], "function_call_output");
+        assert_eq!(entries[1]["messages"][3]["content"], "1: hello\n2: world");
     }
 
     #[tokio::test]
