@@ -79,6 +79,8 @@ struct GotoInput {
 
 #[derive(Debug, serde::Deserialize)]
 struct EditInput {
+    #[serde(default)]
+    path: Option<String>,
     start_line: usize,
     end_line: usize,
     replacement: String,
@@ -224,7 +226,7 @@ impl Tool for SearchFileTool {
             let (_, relative_path) = resolve_workspace_path(&ctx, file)?;
             relative_path
         } else {
-            current_open_file_path(&ctx)?
+            current_open_file_path(&ctx, "search_file")?
         };
         let file_display = relative_display_path(&relative_path);
         let (resolved_path, _) = resolve_workspace_path(&ctx, &file_display)?;
@@ -418,7 +420,7 @@ impl Tool for GotoTool {
     async fn invoke(&self, ctx: ToolContext, input: serde_json::Value) -> Result<ToolResult> {
         let input: GotoInput = serde_json::from_value(input)
             .map_err(|error| anyhow!("invalid goto input: {error}"))?;
-        let relative_path = current_open_file_path(&ctx)?;
+        let relative_path = current_open_file_path(&ctx, "goto")?;
         let file_display = relative_display_path(&relative_path);
         let (resolved_path, _) = resolve_workspace_path(&ctx, &file_display)?;
         let total_lines = read_utf8_file(&resolved_path, &file_display)?
@@ -508,19 +510,23 @@ impl Tool for EditTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.name(),
-            description: "Replace a 1-based inclusive line range in the currently open file, then show the updated viewer window.",
+            description: "Replace or insert a 1-based line range in a UTF-8 file, then show the updated viewer window. If path is omitted, edits the currently open file.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path to edit. Defaults to the current open file. Missing files can be created with start_line=1 and end_line=0.",
+                    },
                     "start_line": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "First 1-based line to replace in the open file.",
+                        "description": "First 1-based line to replace, or insertion point when end_line is start_line - 1.",
                     },
                     "end_line": {
                         "type": "integer",
-                        "minimum": 1,
-                        "description": "Last 1-based line to replace in the open file.",
+                        "minimum": 0,
+                        "description": "Last 1-based line to replace. Use start_line - 1 for pure insertion, for example start_line=1,end_line=0 to create or prepend.",
                     },
                     "replacement": {
                         "type": "string",
@@ -539,25 +545,41 @@ impl Tool for EditTool {
         if input.start_line == 0 {
             bail!("edit start_line must be at least 1");
         }
-        if input.end_line < input.start_line {
-            bail!("edit end_line must be greater than or equal to start_line");
+        if input.end_line < input.start_line.saturating_sub(1) {
+            bail!("edit end_line must be greater than or equal to start_line - 1");
         }
 
-        let relative_path = current_open_file_path(&ctx)?;
+        let (resolved_path, relative_path, file_existed) =
+            resolve_edit_target(&ctx, input.path.as_deref())?;
         let file_display = relative_display_path(&relative_path);
-        let (resolved_path, _) = resolve_workspace_path(&ctx, &file_display)?;
-        if !resolved_path.is_file() {
+        if file_existed && !resolved_path.is_file() {
             bail!("edit target is not a file: {file_display}");
         }
 
-        let original = read_utf8_file(&resolved_path, &file_display)?;
-        let final_newline = original.ends_with('\n');
+        let original = if file_existed {
+            read_utf8_file(&resolved_path, &file_display)?
+        } else {
+            String::new()
+        };
+        let final_newline =
+            original.ends_with('\n') || (!file_existed && input.replacement.ends_with('\n'));
         let mut lines = split_edit_lines(&original);
+        if !file_existed && (input.start_line != 1 || input.end_line != 0) {
+            bail!("edit can only create a missing file with start_line=1 and end_line=0");
+        }
         if input.end_line > lines.len() {
             bail!(
                 "edit line range {}-{} exceeds file length {}",
                 input.start_line,
                 input.end_line,
+                lines.len()
+            );
+        }
+        let insertion_point = input.end_line + 1 == input.start_line;
+        if insertion_point && input.start_line > lines.len() + 1 {
+            bail!(
+                "edit insertion line {} exceeds file length {}",
+                input.start_line,
                 lines.len()
             );
         }
@@ -571,12 +593,12 @@ impl Tool for EditTool {
         let total_lines = lines.len();
         let start_line = window_start_for_line(input.start_line, total_lines);
         ctx.update_viewer_state(|state| {
-            let Some(open_file) = state.open_file.as_mut() else {
-                return Err(anyhow!("edit requires an open file"));
-            };
-            open_file.window_start = start_line;
-            Ok(())
-        })??;
+            state.current_dir = parent_relative_dir(&relative_path);
+            state.open_file = Some(OpenFileState {
+                relative_path: relative_path.clone(),
+                window_start: start_line,
+            });
+        })?;
 
         render_open_file(&ctx)
     }
@@ -595,11 +617,75 @@ fn resolve_directory_arg(ctx: &ToolContext, dir: Option<&str>) -> Result<PathBuf
     }
 }
 
-fn current_open_file_path(ctx: &ToolContext) -> Result<PathBuf> {
+fn current_open_file_path(ctx: &ToolContext, tool_name: &str) -> Result<PathBuf> {
     ctx.viewer_state()?
         .open_file
         .map(|open_file| open_file.relative_path)
-        .ok_or_else(|| anyhow!("search_file requires a file argument or an open file"))
+        .ok_or_else(|| anyhow!("{tool_name} requires a path/file argument or an open file"))
+}
+
+fn resolve_edit_target(ctx: &ToolContext, path: Option<&str>) -> Result<(PathBuf, PathBuf, bool)> {
+    if let Some(path) = path {
+        resolve_existing_or_new_workspace_file(ctx, path)
+    } else {
+        let relative_path = current_open_file_path(ctx, "edit")?;
+        let file_display = relative_display_path(&relative_path);
+        let (resolved_path, relative_path) = resolve_workspace_path(ctx, &file_display)?;
+        Ok((resolved_path, relative_path, true))
+    }
+}
+
+fn resolve_existing_or_new_workspace_file(
+    ctx: &ToolContext,
+    raw_path: &str,
+) -> Result<(PathBuf, PathBuf, bool)> {
+    match resolve_workspace_path(ctx, raw_path) {
+        Ok((resolved_path, relative_path)) => Ok((resolved_path, relative_path, true)),
+        Err(existing_error) => resolve_new_workspace_file(ctx, raw_path)
+            .map(|(resolved_path, relative_path)| (resolved_path, relative_path, false))
+            .map_err(|new_error| anyhow!("{existing_error}; {new_error}")),
+    }
+}
+
+fn resolve_new_workspace_file(ctx: &ToolContext, raw_path: &str) -> Result<(PathBuf, PathBuf)> {
+    if raw_path.trim().is_empty() {
+        bail!("edit path must not be empty");
+    }
+
+    let workspace_root = workspace_root(ctx)?;
+    let input = PathBuf::from(raw_path);
+    let candidate = if input.is_absolute() {
+        input.clone()
+    } else {
+        workspace_root.join(&input)
+    };
+    let Some(file_name) = candidate.file_name() else {
+        bail!("edit path must name a file: {}", input.display());
+    };
+    if file_name == OsStr::new(".") || file_name == OsStr::new("..") {
+        bail!("edit path must name a file: {}", input.display());
+    }
+
+    let Some(parent) = candidate.parent() else {
+        bail!(
+            "edit path must have a parent directory: {}",
+            input.display()
+        );
+    };
+    let resolved_parent = parent
+        .canonicalize()
+        .map_err(|error| anyhow!("edit target parent does not exist: {error}"))?;
+    if !resolved_parent.starts_with(&workspace_root) {
+        bail!("path escapes workspace root: {}", input.display());
+    }
+
+    let resolved_path = resolved_parent.join(file_name);
+    let relative_path = resolved_path
+        .strip_prefix(&workspace_root)
+        .map(Path::to_path_buf)
+        .map_err(|error| anyhow!(error))?;
+
+    Ok((resolved_path, relative_path))
 }
 
 fn update_directory_from_path(ctx: &ToolContext, relative_path: &Path) -> Result<()> {
@@ -1132,6 +1218,65 @@ mod tests {
             "first\ninserted-a\ninserted-b\nthird\n"
         );
         assert_eq!(result.metadata["path"], "src/lib.rs");
+    }
+
+    #[tokio::test]
+    async fn edit_replaces_line_range_in_explicit_path_without_open_file() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let root = tempdir.path();
+        fs::create_dir(root.join("src")).expect("src dir should be created");
+        fs::write(root.join("src/lib.rs"), "first\nsecond\nthird\n")
+            .expect("file should be written");
+
+        let result = EditTool
+            .invoke(
+                context(root),
+                serde_json::json!({
+                    "path": "src/lib.rs",
+                    "start_line": 2,
+                    "end_line": 2,
+                    "replacement": "inserted",
+                }),
+            )
+            .await
+            .expect("edit should succeed");
+
+        assert!(result.output_text.contains("2: inserted"));
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).expect("edited file should be readable"),
+            "first\ninserted\nthird\n"
+        );
+        assert_eq!(result.metadata["path"], "src/lib.rs");
+    }
+
+    #[tokio::test]
+    async fn edit_creates_missing_file_with_insert_range() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let root = tempdir.path();
+
+        let result = EditTool
+            .invoke(
+                context(root),
+                serde_json::json!({
+                    "path": "kmp.py",
+                    "start_line": 1,
+                    "end_line": 0,
+                    "replacement": "def kmp_search(text, pattern):\n    return []\n",
+                }),
+            )
+            .await
+            .expect("edit should create the missing file");
+
+        assert!(
+            result
+                .output_text
+                .contains("1: def kmp_search(text, pattern):")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("kmp.py")).expect("created file should be readable"),
+            "def kmp_search(text, pattern):\n    return []\n"
+        );
+        assert_eq!(result.metadata["path"], "kmp.py");
     }
 
     #[tokio::test]
