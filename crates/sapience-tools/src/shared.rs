@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ignore::WalkBuilder;
@@ -52,49 +52,6 @@ pub fn resolve_workspace_path(ctx: &ToolContext, raw_path: &str) -> Result<(Path
         .expect("resolved path should stay within workspace root");
 
     Ok((resolved, relative))
-}
-
-pub fn resolve_new_workspace_path(ctx: &ToolContext, raw_path: &str) -> Result<(PathBuf, PathBuf)> {
-    let workspace_root = workspace_root(ctx)?;
-    let input = PathBuf::from(raw_path);
-    if raw_path.trim().is_empty() {
-        bail!("path must not be empty");
-    }
-    if input.is_absolute() {
-        bail!("path must be relative: {}", input.display());
-    }
-
-    let mut relative = PathBuf::new();
-    for component in input.components() {
-        match component {
-            Component::Normal(part) => relative.push(part),
-            Component::CurDir => {}
-            Component::ParentDir => bail!("path escapes workspace root: {}", input.display()),
-            Component::RootDir | Component::Prefix(_) => {
-                bail!("path must be relative: {}", input.display());
-            }
-        }
-    }
-
-    if relative.as_os_str().is_empty() {
-        bail!("path must not resolve to workspace root");
-    }
-
-    let parent = relative
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map_or_else(
-            || workspace_root.clone(),
-            |parent| workspace_root.join(parent),
-        );
-    let resolved_parent = parent
-        .canonicalize()
-        .with_context(|| format!("parent path does not exist: {}", parent.display()))?;
-    if !resolved_parent.starts_with(&workspace_root) {
-        bail!("path escapes workspace root: {}", input.display());
-    }
-
-    Ok((workspace_root.join(&relative), relative))
 }
 
 pub fn relative_display_path(relative_path: &Path) -> String {
@@ -163,7 +120,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{relative_display_path, resolve_new_workspace_path, resolve_workspace_path};
+    use super::{relative_display_path, resolve_workspace_path};
     use crate::ToolContext;
 
     #[test]
@@ -195,31 +152,6 @@ mod tests {
             &absolute_path.display().to_string(),
         )
         .expect_err("outside absolute path should be rejected");
-
-        assert!(error.to_string().contains("escapes workspace root"));
-    }
-
-    #[test]
-    fn resolve_new_workspace_path_accepts_new_leaf_inside_existing_parent() {
-        let workspace = tempdir().expect("workspace tempdir should be created");
-        fs::create_dir(workspace.path().join("src")).expect("src dir should be created");
-
-        let (_resolved, relative_path) = resolve_new_workspace_path(
-            &ToolContext::new(workspace.path().to_path_buf()),
-            "src/new.rs",
-        )
-        .expect("new workspace-local path should resolve");
-
-        assert_eq!(relative_display_path(&relative_path), "src/new.rs");
-    }
-
-    #[test]
-    fn resolve_new_workspace_path_rejects_parent_escape() {
-        let workspace = tempdir().expect("workspace tempdir should be created");
-
-        let error =
-            resolve_new_workspace_path(&ToolContext::new(workspace.path().to_path_buf()), "../x")
-                .expect_err("parent traversal should be rejected");
 
         assert!(error.to_string().contains("escapes workspace root"));
     }

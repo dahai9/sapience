@@ -1,6 +1,7 @@
 //! Tool definitions and routing for sapience.
 
 mod codex;
+mod codex_apply_patch;
 mod shared;
 mod swe;
 
