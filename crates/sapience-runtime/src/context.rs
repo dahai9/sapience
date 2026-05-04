@@ -33,13 +33,23 @@ pub trait ContextManager: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct DefaultContextManager {
     workspace_root: PathBuf,
+    base_instruction: String,
 }
 
 impl DefaultContextManager {
     /// Creates a context manager rooted in a specific workspace.
     #[must_use]
-    pub const fn new(workspace_root: PathBuf) -> Self {
-        Self { workspace_root }
+    pub fn new(workspace_root: PathBuf) -> Self {
+        Self::with_base_instruction(workspace_root, DEFAULT_SYSTEM_PROMPT.to_owned())
+    }
+
+    /// Creates a context manager with an explicit base system instruction.
+    #[must_use]
+    pub const fn with_base_instruction(workspace_root: PathBuf, base_instruction: String) -> Self {
+        Self {
+            workspace_root,
+            base_instruction,
+        }
     }
 
     fn project_instruction_file(&self) -> PathBuf {
@@ -75,6 +85,7 @@ impl ContextManager for DefaultContextManager {
     ) -> Result<PromptBundle> {
         let project_instructions = self.load_project_instructions();
         let system_message = build_system_message(
+            &self.base_instruction,
             project_instructions
                 .as_ref()
                 .map(|(_, instructions)| instructions.as_str()),
@@ -97,13 +108,11 @@ impl ContextManager for DefaultContextManager {
     }
 }
 
-fn build_system_message(project_instructions: Option<&str>) -> String {
+fn build_system_message(base_instruction: &str, project_instructions: Option<&str>) -> String {
     project_instructions.map_or_else(
-        || DEFAULT_SYSTEM_PROMPT.to_owned(),
+        || base_instruction.to_owned(),
         |instructions| {
-            format!(
-                "{DEFAULT_SYSTEM_PROMPT}\n\nRepository instructions from AGENTS.md:\n{instructions}"
-            )
+            format!("{base_instruction}\n\nRepository instructions from AGENTS.md:\n{instructions}")
         },
     )
 }
@@ -181,6 +190,24 @@ mod tests {
         assert_eq!(bundle.project_instruction_path, None);
         match &bundle.request.messages[0] {
             ModelMessage::System(text) => assert_eq!(text, DEFAULT_SYSTEM_PROMPT),
+            other => panic!("expected system message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_prompt_uses_configured_base_instruction() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let manager = DefaultContextManager::with_base_instruction(
+            tempdir.path().to_path_buf(),
+            "Configured base instruction.".to_owned(),
+        );
+
+        let bundle = manager
+            .build_prompt(&[ModelMessage::User("inspect the repo".to_owned())], &[])
+            .expect("prompt should build");
+
+        match &bundle.request.messages[0] {
+            ModelMessage::System(text) => assert_eq!(text, "Configured base instruction."),
             other => panic!("expected system message, got {other:?}"),
         }
     }

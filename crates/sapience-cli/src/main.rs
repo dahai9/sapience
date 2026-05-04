@@ -40,6 +40,7 @@ async fn main() -> Result<()> {
 fn build_runtime(workspace_root: PathBuf) -> Result<Runtime<Box<dyn ModelClient>>> {
     let config = AppConfig::load()?;
     let tool_registry = build_tool_registry(config.tools.toolset);
+    let base_instruction = config.runtime.resolve_base_instruction()?;
     let request_log_path = config.runtime.resolve_request_log_path()?;
     let model_client: Box<dyn ModelClient> = match config
         .model
@@ -53,7 +54,10 @@ fn build_runtime(workspace_root: PathBuf) -> Result<Runtime<Box<dyn ModelClient>
         model_client,
         tool_registry,
         workspace_root,
-        RuntimeOptions { request_log_path },
+        RuntimeOptions {
+            base_instruction: Some(base_instruction),
+            request_log_path,
+        },
     ))
 }
 

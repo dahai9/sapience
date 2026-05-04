@@ -77,12 +77,21 @@ pub struct ModelConfig {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
 pub struct RuntimeFileConfig {
     #[serde(default)]
+    pub base_instruction: Option<PathBuf>,
+    #[serde(default)]
     pub log_request: bool,
     #[serde(default)]
     pub request_log_path: Option<PathBuf>,
 }
 
 impl RuntimeFileConfig {
+    pub fn resolve_base_instruction(&self) -> Result<String> {
+        let home_dir = env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME is not set, cannot resolve runtime.base_instruction")?;
+        self.base_instruction_from_config_dir(&config_dir_from(&home_dir))
+    }
+
     pub fn resolve_request_log_path(&self) -> Result<Option<PathBuf>> {
         if !self.log_request {
             return Ok(None);
@@ -92,6 +101,30 @@ impl RuntimeFileConfig {
             .map(PathBuf::from)
             .context("HOME is not set, cannot resolve runtime.request_log_path")?;
         Ok(self.request_log_path_from_config_dir(&config_dir_from(&home_dir)))
+    }
+
+    fn base_instruction_from_config_dir(&self, config_dir: &Path) -> Result<String> {
+        let path = self.base_instruction_path_from_config_dir(config_dir);
+        let raw = fs::read_to_string(&path).with_context(|| {
+            format!("failed to read runtime.base_instruction {}", path.display())
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("runtime.base_instruction must point to a non-empty file");
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    fn base_instruction_path_from_config_dir(&self, config_dir: &Path) -> PathBuf {
+        let path = self
+            .base_instruction
+            .clone()
+            .unwrap_or_else(default_base_instruction_path);
+        if path.is_absolute() {
+            path
+        } else {
+            config_dir.join(path)
+        }
     }
 
     fn request_log_path_from_config_dir(&self, config_dir: &Path) -> Option<PathBuf> {
@@ -111,6 +144,14 @@ impl RuntimeFileConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if self
+            .base_instruction
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            anyhow::bail!("runtime.base_instruction must not be empty");
+        }
+
         if self.log_request
             && self
                 .request_log_path
@@ -211,6 +252,10 @@ fn default_request_log_path() -> PathBuf {
     PathBuf::from("requests.jsonl")
 }
 
+fn default_base_instruction_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../codex/prompt/prompt5.5.md")
+}
+
 fn config_dir_from(home_dir: &Path) -> PathBuf {
     home_dir.join(CONFIG_DIR_NAME)
 }
@@ -256,6 +301,7 @@ provider = "openai"
 toolset = "codex"
 
 [runtime]
+base_instruction = "base.md"
 log_request = true
 request_log_path = "api-requests.jsonl"
 
@@ -271,6 +317,10 @@ base_url = "https://example.com/v1"
 
         assert_eq!(config.model.provider, Some(ModelProvider::OpenAi));
         assert!(config.runtime.log_request);
+        assert_eq!(
+            config.runtime.base_instruction.as_deref(),
+            Some(std::path::Path::new("base.md"))
+        );
         assert_eq!(
             config.runtime.request_log_path.as_deref(),
             Some(std::path::Path::new("api-requests.jsonl"))
@@ -327,6 +377,7 @@ model = "gpt-5.4"
     #[test]
     fn runtime_request_logging_defaults_to_config_dir_jsonl() {
         let config = RuntimeFileConfig {
+            base_instruction: None,
             log_request: true,
             request_log_path: None,
         };
@@ -342,6 +393,7 @@ model = "gpt-5.4"
     #[test]
     fn runtime_request_logging_accepts_absolute_path() {
         let config = RuntimeFileConfig {
+            base_instruction: None,
             log_request: true,
             request_log_path: Some(PathBuf::from("/tmp/sapience-requests.jsonl")),
         };
@@ -352,5 +404,37 @@ model = "gpt-5.4"
             .expect("path should resolve");
 
         assert_eq!(path, PathBuf::from("/tmp/sapience-requests.jsonl"));
+    }
+
+    #[test]
+    fn runtime_base_instruction_defaults_to_codex_prompt() {
+        let config = RuntimeFileConfig::default();
+        let config_dir = std::path::Path::new("/home/example/.minicodex");
+
+        let instruction = config
+            .base_instruction_from_config_dir(config_dir)
+            .expect("default prompt should resolve in this checkout");
+
+        assert!(instruction.starts_with("You are Codex, a coding agent based on GPT-5."));
+    }
+
+    #[test]
+    fn runtime_base_instruction_accepts_relative_config_path() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let config_dir = tempdir.path().join(super::CONFIG_DIR_NAME);
+        fs::create_dir_all(&config_dir).expect("config dir should be created");
+        fs::write(config_dir.join("base.md"), "Configured base instruction.\n")
+            .expect("base prompt should be written");
+        let config = RuntimeFileConfig {
+            base_instruction: Some(PathBuf::from("base.md")),
+            log_request: false,
+            request_log_path: None,
+        };
+
+        let instruction = config
+            .base_instruction_from_config_dir(&config_dir)
+            .expect("configured prompt should resolve");
+
+        assert_eq!(instruction, "Configured base instruction.");
     }
 }

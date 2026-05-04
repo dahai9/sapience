@@ -35,6 +35,7 @@ pub struct Runtime<M> {
     model_client: Arc<M>,
     tool_registry: Arc<ToolRegistry>,
     workspace_root: PathBuf,
+    base_instruction: String,
     request_log_path: Option<PathBuf>,
     next_turn_ordinal: AtomicU64,
 }
@@ -42,6 +43,8 @@ pub struct Runtime<M> {
 /// Optional runtime behavior toggles.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RuntimeOptions {
+    /// Base system instruction used before workspace-specific instructions.
+    pub base_instruction: Option<String>,
     /// File that receives one pretty-printed normalized model request per API call.
     pub request_log_path: Option<PathBuf>,
 }
@@ -73,6 +76,9 @@ where
             model_client: Arc::new(model_client),
             tool_registry: Arc::new(tool_registry),
             workspace_root,
+            base_instruction: options
+                .base_instruction
+                .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_owned()),
             request_log_path: options.request_log_path,
             next_turn_ordinal: AtomicU64::new(1),
         }
@@ -85,6 +91,7 @@ where
             Arc::clone(&self.model_client),
             Arc::clone(&self.tool_registry),
             self.workspace_root.clone(),
+            self.base_instruction.clone(),
             self.request_log_path.clone(),
             session_id,
         )
@@ -115,6 +122,7 @@ where
             model_client: Arc::clone(&self.model_client),
             tool_registry: Arc::clone(&self.tool_registry),
             workspace_root: self.workspace_root.clone(),
+            base_instruction: self.base_instruction.clone(),
             session_id,
             turn_id,
             input,
@@ -180,6 +188,7 @@ pub struct RuntimeSession<M> {
     model_client: Arc<M>,
     tool_registry: Arc<ToolRegistry>,
     workspace_root: PathBuf,
+    base_instruction: String,
     request_log_path: Option<PathBuf>,
     session_id: SessionId,
     next_turn_ordinal: AtomicU64,
@@ -194,6 +203,7 @@ where
         model_client: Arc<M>,
         tool_registry: Arc<ToolRegistry>,
         workspace_root: PathBuf,
+        base_instruction: String,
         request_log_path: Option<PathBuf>,
         session_id: SessionId,
     ) -> Self {
@@ -201,6 +211,7 @@ where
             model_client,
             tool_registry,
             workspace_root: workspace_root.clone(),
+            base_instruction,
             request_log_path,
             session_id,
             next_turn_ordinal: AtomicU64::new(1),
@@ -246,6 +257,7 @@ where
             model_client: Arc::clone(&self.model_client),
             tool_registry: Arc::clone(&self.tool_registry),
             workspace_root: self.workspace_root.clone(),
+            base_instruction: self.base_instruction.clone(),
             session_id: self.session_id.clone(),
             turn_id,
             input,
@@ -294,6 +306,7 @@ struct ActiveTurnInit<M> {
     model_client: Arc<M>,
     tool_registry: Arc<ToolRegistry>,
     workspace_root: PathBuf,
+    base_instruction: String,
     session_id: SessionId,
     turn_id: TurnId,
     input: UserInput,
@@ -319,7 +332,10 @@ where
                 input_schema: spec.input_schema,
             })
             .collect();
-        let context_manager = DefaultContextManager::new(init.workspace_root);
+        let context_manager = DefaultContextManager::with_base_instruction(
+            init.workspace_root,
+            init.base_instruction,
+        );
 
         Self {
             model_client: init.model_client,
@@ -964,6 +980,7 @@ mod tests {
             tools,
             tempdir.path().to_path_buf(),
             RuntimeOptions {
+                base_instruction: None,
                 request_log_path: Some(log_path.clone()),
             },
         );

@@ -107,6 +107,7 @@ provider = "openai"
 toolset = "swe"
 
 [runtime]
+base_instruction = "/home/dahai003/repo/codex_learn/codex/prompt/prompt5.5.md"
 log_request = false
 
 [openai]
@@ -123,6 +124,11 @@ base_url = "https://api.openai.com/v1"
 Both toolsets also expose `exec_command` for non-interactive shell commands in the workspace.
 
 If omitted, `tools.toolset` defaults to `"swe"`.
+
+`runtime.base_instruction` points to the Markdown file used as the base system prompt.
+If omitted, the CLI defaults to the sibling checkout's
+`codex/prompt/prompt5.5.md`. Relative paths are resolved under `~/.minicodex`;
+absolute paths are used as-is.
 
 Set `runtime.log_request = true` to append each model API request to
 `~/.minicodex/requests.jsonl` as a pretty-printed JSON object. Relative
