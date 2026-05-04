@@ -1012,12 +1012,568 @@ enum OpenAiMessageContent {
     Other,
 }
 
+// ---------------------------------------------------------------------------
+// Anthropic Messages API provider
+// ---------------------------------------------------------------------------
+
+const ANTHROPIC_RETRY_DELAYS_SECS: [u64; 5] = [2, 4, 8, 16, 32];
+const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 16384;
+
+/// Configuration for the Anthropic Messages API provider.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnthropicConfig {
+    /// Anthropic API key.
+    pub api_key: String,
+    /// Model identifier (e.g. `"claude-sonnet-4-20250514"`).
+    pub model: String,
+    /// Base URL for the Anthropic API.
+    pub base_url: String,
+    /// Maximum tokens per response.
+    pub max_tokens: u32,
+}
+
+impl AnthropicConfig {
+    /// Creates a config with default values and an empty API key.
+    #[must_use]
+    pub fn with_defaults() -> Self {
+        Self {
+            api_key: String::new(),
+            model: "claude-sonnet-4-20250514".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            max_tokens: ANTHROPIC_DEFAULT_MAX_TOKENS,
+        }
+    }
+
+    /// Creates a config populated from environment variables.
+    pub fn from_env() -> Result<Self> {
+        let mut config = Self::with_defaults();
+        config.apply_env_overrides()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Applies environment variable overrides to the current config values.
+    pub fn apply_env_overrides(&mut self) -> Result<()> {
+        if let Ok(api_key) = env::var("ANTHROPIC_API_KEY") {
+            self.api_key = api_key;
+        }
+
+        if let Ok(model) = env::var("ANTHROPIC_MODEL") {
+            self.model = model;
+        }
+
+        if let Ok(base_url) = env::var("ANTHROPIC_BASE_URL") {
+            self.base_url = base_url;
+        }
+
+        Ok(())
+    }
+
+    /// Validates that all required fields are present and non-empty.
+    pub fn validate(&self) -> Result<()> {
+        if self.api_key.trim().is_empty() {
+            bail!("ANTHROPIC_API_KEY must be set");
+        }
+
+        if self.model.trim().is_empty() {
+            bail!("ANTHROPIC_MODEL must not be empty");
+        }
+
+        if self.base_url.trim().is_empty() {
+            bail!("ANTHROPIC_BASE_URL must not be empty");
+        }
+
+        Ok(())
+    }
+}
+
+/// A model client backed by the Anthropic Messages API.
+#[derive(Clone, Debug)]
+pub struct AnthropicModelClient {
+    http_client: reqwest::Client,
+    config: AnthropicConfig,
+}
+
+impl AnthropicModelClient {
+    /// Creates an Anthropic client from explicit configuration.
+    pub fn new(config: AnthropicConfig) -> Result<Self> {
+        let http_client = reqwest::Client::builder()
+            .build()
+            .context("failed to build Anthropic HTTP client")?;
+
+        Ok(Self {
+            http_client,
+            config,
+        })
+    }
+
+    fn endpoint_url(&self) -> String {
+        format!(
+            "{}/v1/messages",
+            self.config.base_url.trim_end_matches('/')
+        )
+    }
+
+    fn build_request_body(&self, request: ModelRequest) -> serde_json::Value {
+        let mut system_parts = Vec::new();
+        let mut messages = Vec::new();
+
+        for message in request.messages {
+            match message {
+                ModelMessage::System(text) => {
+                    system_parts.push(serde_json::json!({
+                        "type": "text",
+                        "text": text,
+                    }));
+                }
+                ModelMessage::User(text) => {
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": text,
+                    }));
+                }
+                ModelMessage::Assistant(text) => {
+                    messages.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": text,
+                    }));
+                }
+                ModelMessage::ToolCall(call) => {
+                    messages.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": call.id.0,
+                            "name": call.tool_name,
+                            "input": call.input,
+                        }],
+                    }));
+                }
+                ModelMessage::ToolResult(result) => {
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": result.tool_call_id.0,
+                            "content": result.output_text,
+                        }],
+                    }));
+                }
+            }
+        }
+
+        let tools = request
+            .available_tools
+            .into_iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut body = serde_json::json!({
+            "model": self.config.model,
+            "max_tokens": self.config.max_tokens,
+            "messages": messages,
+            "stream": true,
+        });
+
+        if !system_parts.is_empty() {
+            body["system"] = serde_json::Value::Array(system_parts);
+        }
+
+        if !tools.is_empty() {
+            body["tools"] = serde_json::Value::Array(tools);
+        }
+
+        body
+    }
+
+    async fn execute_stream_request_once(
+        &self,
+        body: &serde_json::Value,
+    ) -> std::result::Result<Response, AnthropicRequestError> {
+        let response = self
+            .http_client
+            .post(self.endpoint_url())
+            .header("x-api-key", &self.config.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| {
+                AnthropicRequestError::new(
+                    format!("failed to call Anthropic Messages API: {error}"),
+                    is_retryable_request_error(&error),
+                )
+            })?;
+
+        let status = response.status();
+
+        if !status.is_success() {
+            let body_text = response.text().await.map_err(|error| {
+                AnthropicRequestError::new(
+                    format!("failed to read Anthropic Messages API error body: {error}"),
+                    error.is_timeout() || error.is_body(),
+                )
+            })?;
+
+            return Err(AnthropicRequestError::new(
+                format!("Anthropic Messages API returned {status}: {body_text}"),
+                is_retryable_status(status),
+            ));
+        }
+
+        Ok(response)
+    }
+
+    async fn execute_stream_request_with_retry(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<Response> {
+        let mut attempt_count: usize = 0;
+
+        loop {
+            attempt_count += 1;
+
+            match self.execute_stream_request_once(body).await {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    let Some(delay_secs) = ANTHROPIC_RETRY_DELAYS_SECS
+                        .get(attempt_count.saturating_sub(1))
+                        .copied()
+                    else {
+                        return Err(error.into_anyhow(attempt_count));
+                    };
+
+                    if !error.retryable {
+                        return Err(error.into_anyhow(attempt_count));
+                    }
+
+                    sleep(Duration::from_secs(delay_secs)).await;
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ModelClient for AnthropicModelClient {
+    async fn stream(&self, request: ModelRequest) -> Result<ReceiverStream<ModelEvent>> {
+        let body = self.build_request_body(request);
+        let response = self.execute_stream_request_with_retry(&body).await?;
+
+        let (sender, receiver) = mpsc::channel(16);
+        tokio::spawn(async move {
+            if let Err(error) = stream_anthropic_response(response, sender.clone()).await {
+                let _ = sender.send(ModelEvent::Failed(error.to_string())).await;
+            }
+        });
+
+        Ok(ReceiverStream::new(receiver))
+    }
+}
+
+#[derive(Debug)]
+struct AnthropicRequestError {
+    message: String,
+    retryable: bool,
+}
+
+impl AnthropicRequestError {
+    const fn new(message: String, retryable: bool) -> Self {
+        Self { message, retryable }
+    }
+
+    fn into_anyhow(self, attempt_count: usize) -> anyhow::Error {
+        if self.retryable && attempt_count > 1 {
+            anyhow!("{} after {attempt_count} attempts", self.message)
+        } else {
+            anyhow!(self.message)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic SSE streaming
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct AnthropicStreamState {
+    output_text: String,
+    pending_tool_calls: BTreeMap<usize, PendingToolCall>,
+    terminal_seen: bool,
+}
+
+#[derive(Debug, Default)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    json_accumulator: String,
+}
+
+impl AnthropicStreamState {
+    fn handle_event(&mut self, event: &SseEvent) -> Result<AnthropicStreamAction> {
+        let event_type = event.event.as_deref().unwrap_or("unknown");
+
+        match event_type {
+            "message_start" => Self::handle_message_start(&event.data),
+            "content_block_start" => self.handle_content_block_start(&event.data),
+            "content_block_delta" => self.handle_content_block_delta(&event.data),
+            "content_block_stop" => self.handle_content_block_stop(&event.data),
+            "message_stop" => {
+                self.terminal_seen = true;
+                Ok(AnthropicStreamAction::Stop(vec![ModelEvent::Completed(
+                    std::mem::take(&mut self.output_text),
+                )]))
+            }
+            "error" => {
+                let payload: serde_json::Value = serde_json::from_str(&event.data)
+                    .unwrap_or_else(|_| serde_json::json!({"raw": event.data}));
+                let message = payload
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| payload.get("message").and_then(serde_json::Value::as_str))
+                    .unwrap_or("unknown Anthropic stream error");
+                Ok(AnthropicStreamAction::Stop(vec![ModelEvent::Failed(
+                    message.to_owned(),
+                )]))
+            }
+            _ => Ok(AnthropicStreamAction::Continue(Vec::new())),
+        }
+    }
+
+    fn handle_message_start(data: &str) -> Result<AnthropicStreamAction> {
+        let payload: serde_json::Value = serde_json::from_str(data)
+            .with_context(|| format!("failed to parse Anthropic message_start: {data}"))?;
+
+        let events = payload
+            .get("message")
+            .and_then(|m| m.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(Vec::new, |id| vec![ModelEvent::ResponseCreated(id.to_owned())]);
+
+        Ok(AnthropicStreamAction::Continue(events))
+    }
+
+    fn handle_content_block_start(&mut self, data: &str) -> Result<AnthropicStreamAction> {
+        let payload: serde_json::Value = serde_json::from_str(data)
+            .with_context(|| format!("failed to parse Anthropic content_block_start: {data}"))?;
+
+        let index = payload
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|i| usize::try_from(i).ok())
+            .unwrap_or(0);
+
+        let Some(block) = payload.get("content_block") else {
+            return Ok(AnthropicStreamAction::Continue(Vec::new()));
+        };
+
+        if block
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            == Some("tool_use")
+        {
+            let id = block
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let name = block
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+
+            self.pending_tool_calls.insert(
+                index,
+                PendingToolCall {
+                    id,
+                    name,
+                    json_accumulator: String::new(),
+                },
+            );
+        }
+
+        Ok(AnthropicStreamAction::Continue(Vec::new()))
+    }
+
+    fn handle_content_block_delta(&mut self, data: &str) -> Result<AnthropicStreamAction> {
+        let payload: serde_json::Value = serde_json::from_str(data)
+            .with_context(|| format!("failed to parse Anthropic content_block_delta: {data}"))?;
+
+        let index = payload
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|i| usize::try_from(i).ok())
+            .unwrap_or(0);
+
+        let Some(delta) = payload.get("delta") else {
+            return Ok(AnthropicStreamAction::Continue(Vec::new()));
+        };
+
+        let delta_type = delta
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+
+        match delta_type {
+            "text_delta" => {
+                let text = delta
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if !text.is_empty() {
+                    self.output_text.push_str(text);
+                    return Ok(AnthropicStreamAction::Continue(vec![
+                        ModelEvent::MessageDelta(text.to_owned()),
+                    ]));
+                }
+            }
+            "input_json_delta" => {
+                let partial = delta
+                    .get("partial_json")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if let Some(pending) = self.pending_tool_calls.get_mut(&index) {
+                    pending.json_accumulator.push_str(partial);
+                }
+            }
+            _ => {}
+        }
+
+        Ok(AnthropicStreamAction::Continue(Vec::new()))
+    }
+
+    fn handle_content_block_stop(&mut self, data: &str) -> Result<AnthropicStreamAction> {
+        let payload: serde_json::Value = serde_json::from_str(data)
+            .with_context(|| format!("failed to parse Anthropic content_block_stop: {data}"))?;
+
+        let index = payload
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|i| usize::try_from(i).ok())
+            .unwrap_or(0);
+
+        if let Some(pending) = self.pending_tool_calls.remove(&index) {
+            let input: serde_json::Value = serde_json::from_str(&pending.json_accumulator)
+                .with_context(|| {
+                    format!(
+                        "failed to parse Anthropic tool input for {}",
+                        pending.name
+                    )
+                })?;
+
+            self.terminal_seen = true;
+            return Ok(AnthropicStreamAction::Stop(vec![
+                ModelEvent::ToolCallRequested(ToolCall {
+                    id: ToolCallId(pending.id),
+                    tool_name: pending.name,
+                    input,
+                }),
+            ]));
+        }
+
+        Ok(AnthropicStreamAction::Continue(Vec::new()))
+    }
+}
+
+enum AnthropicStreamAction {
+    Continue(Vec<ModelEvent>),
+    Stop(Vec<ModelEvent>),
+}
+
+impl std::fmt::Debug for AnthropicStreamAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Continue(events) => f.debug_tuple("Continue").field(events).finish(),
+            Self::Stop(events) => f.debug_tuple("Stop").field(events).finish(),
+        }
+    }
+}
+
+async fn stream_anthropic_response(
+    mut response: Response,
+    sender: mpsc::Sender<ModelEvent>,
+) -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut state = AnthropicStreamState::default();
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("failed to read Anthropic Messages API stream")?
+    {
+        buffer.extend_from_slice(&chunk);
+        if process_anthropic_sse_buffer(&mut buffer, &mut state, &sender).await? {
+            return Ok(());
+        }
+    }
+
+    if !buffer.is_empty() {
+        let event = std::mem::take(&mut buffer);
+        if process_anthropic_sse_event(&event, &mut state, &sender).await? {
+            return Ok(());
+        }
+    }
+
+    if state.terminal_seen {
+        Ok(())
+    } else {
+        bail!("Anthropic streaming response ended before a terminal event")
+    }
+}
+
+async fn process_anthropic_sse_buffer(
+    buffer: &mut Vec<u8>,
+    state: &mut AnthropicStreamState,
+    sender: &mpsc::Sender<ModelEvent>,
+) -> Result<bool> {
+    while let Some(event) = take_sse_event(buffer) {
+        if process_anthropic_sse_event(&event, state, sender).await? {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+async fn process_anthropic_sse_event(
+    event: &[u8],
+    state: &mut AnthropicStreamState,
+    sender: &mpsc::Sender<ModelEvent>,
+) -> Result<bool> {
+    let Some(sse_event) = parse_sse_event(event)? else {
+        return Ok(false);
+    };
+
+    let action = state.handle_event(&sse_event)?;
+    let should_stop = matches!(action, AnthropicStreamAction::Stop(_));
+    let events = match action {
+        AnthropicStreamAction::Continue(events) | AnthropicStreamAction::Stop(events) => events,
+    };
+
+    for event in events {
+        if sender.send(event).await.is_err() {
+            return Ok(true);
+        }
+    }
+
+    Ok(should_stop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ModelEvent, ModelMessage, ModelRequest, ModelToolSpec, OpenAiConfig, OpenAiModelClient,
-        OpenAiRequestError, OpenAiResponse, OpenAiStreamAction, OpenAiStreamState,
-        is_retryable_status, model_message_to_openai_input, parse_sse_event,
+        AnthropicConfig, AnthropicModelClient, AnthropicRequestError, AnthropicStreamAction,
+        AnthropicStreamState, ModelEvent, ModelMessage, ModelRequest, ModelToolSpec, OpenAiConfig,
+        OpenAiModelClient, OpenAiRequestError, OpenAiResponse, OpenAiStreamAction,
+        OpenAiStreamState, is_retryable_status, model_message_to_openai_input, parse_sse_event,
         response_to_model_events, take_sse_event,
     };
     use reqwest::StatusCode;
@@ -1482,6 +2038,274 @@ data: {"type":"response.completed","response":{"status":"completed","output_text
         assert_eq!(
             error.to_string(),
             "OpenAI Responses API returned 504 Gateway Timeout after 6 attempts"
+        );
+    }
+
+    // ---- Anthropic tests ----
+
+    fn anthropic_model_events_from_sse_text(input: &str) -> Vec<ModelEvent> {
+        let mut buffer = input.as_bytes().to_vec();
+        let mut state = AnthropicStreamState::default();
+        let mut events = Vec::new();
+
+        while let Some(event) = take_sse_event(&mut buffer) {
+            let Some(event) = parse_sse_event(&event).expect("SSE event should parse") else {
+                continue;
+            };
+            let action = state
+                .handle_event(&event)
+                .expect("Anthropic stream event should parse");
+            let should_stop = matches!(action, AnthropicStreamAction::Stop(_));
+            match action {
+                AnthropicStreamAction::Continue(new_events)
+                | AnthropicStreamAction::Stop(new_events) => {
+                    events.extend(new_events);
+                }
+            }
+            if should_stop {
+                break;
+            }
+        }
+
+        events
+    }
+
+    #[test]
+    fn anthropic_request_body_maps_system_and_messages() {
+        let client = AnthropicModelClient::new(AnthropicConfig {
+            api_key: "test-key".to_owned(),
+            model: "claude-sonnet-4-20250514".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            max_tokens: 4096,
+        })
+        .expect("client should build");
+
+        let body = client.build_request_body(ModelRequest {
+            messages: vec![
+                ModelMessage::System("You are a coding agent.".to_owned()),
+                ModelMessage::User("Read src/lib.rs".to_owned()),
+                ModelMessage::Assistant("I'll inspect the file.".to_owned()),
+            ],
+            previous_response_id: None,
+            available_tools: vec![ModelToolSpec {
+                name: "read_file".to_owned(),
+                description: "Read a file".to_owned(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"],
+                }),
+            }],
+        });
+
+        assert_eq!(body["model"], "claude-sonnet-4-20250514");
+        assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["system"][0]["type"], "text");
+        assert_eq!(body["system"][0]["text"], "You are a coding agent.");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "Read src/lib.rs");
+        assert_eq!(body["messages"][1]["role"], "assistant");
+        assert_eq!(body["messages"][1]["content"], "I'll inspect the file.");
+        assert_eq!(body["tools"][0]["name"], "read_file");
+        assert!(body["tools"][0]["input_schema"].is_object());
+    }
+
+    #[test]
+    fn anthropic_request_body_maps_tool_calls_and_results() {
+        let client = AnthropicModelClient::new(AnthropicConfig {
+            api_key: "test-key".to_owned(),
+            model: "claude-sonnet-4-20250514".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            max_tokens: 4096,
+        })
+        .expect("client should build");
+
+        let body = client.build_request_body(ModelRequest {
+            messages: vec![
+                ModelMessage::ToolCall(ToolCall {
+                    id: ToolCallId("toolu_abc".to_owned()),
+                    tool_name: "read_file".to_owned(),
+                    input: serde_json::json!({ "path": "src/lib.rs" }),
+                }),
+                ModelMessage::ToolResult(ToolCallResult {
+                    tool_call_id: ToolCallId("toolu_abc".to_owned()),
+                    tool_name: "read_file".to_owned(),
+                    success: true,
+                    output_text: "1: fn main() {}".to_owned(),
+                    metadata: serde_json::json!({}),
+                }),
+            ],
+            previous_response_id: None,
+            available_tools: Vec::new(),
+        });
+
+        assert_eq!(body["messages"][0]["role"], "assistant");
+        assert_eq!(body["messages"][0]["content"][0]["type"], "tool_use");
+        assert_eq!(body["messages"][0]["content"][0]["id"], "toolu_abc");
+        assert_eq!(body["messages"][0]["content"][0]["name"], "read_file");
+        assert_eq!(
+            body["messages"][0]["content"][0]["input"]["path"],
+            "src/lib.rs"
+        );
+        assert_eq!(body["messages"][1]["role"], "user");
+        assert_eq!(body["messages"][1]["content"][0]["type"], "tool_result");
+        assert_eq!(
+            body["messages"][1]["content"][0]["tool_use_id"],
+            "toolu_abc"
+        );
+        assert_eq!(
+            body["messages"][1]["content"][0]["content"],
+            "1: fn main() {}"
+        );
+    }
+
+    #[test]
+    fn anthropic_request_body_omits_system_when_absent() {
+        let client = AnthropicModelClient::new(AnthropicConfig {
+            api_key: "test-key".to_owned(),
+            model: "claude-sonnet-4-20250514".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            max_tokens: 4096,
+        })
+        .expect("client should build");
+
+        let body = client.build_request_body(ModelRequest {
+            messages: vec![ModelMessage::User("hello".to_owned())],
+            previous_response_id: None,
+            available_tools: Vec::new(),
+        });
+
+        assert!(body.get("system").is_none());
+        assert!(body.get("tools").is_none());
+    }
+
+    #[test]
+    fn anthropic_stream_events_parse_text_deltas() {
+        let events = anthropic_model_events_from_sse_text(
+            r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_123","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"stop_reason":null,"stop_sequence":null}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#,
+        );
+
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::ResponseCreated("msg_123".to_owned()),
+                ModelEvent::MessageDelta("Hello".to_owned()),
+                ModelEvent::MessageDelta(" world".to_owned()),
+                ModelEvent::Completed("Hello world".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_events_parse_tool_use() {
+        let events = anthropic_model_events_from_sse_text(
+            r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_456","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"stop_reason":null,"stop_sequence":null}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_abc","name":"read_file","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"src/lib.rs\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+"#,
+        );
+
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::ResponseCreated("msg_456".to_owned()),
+                ModelEvent::ToolCallRequested(ToolCall {
+                    id: ToolCallId("toolu_abc".to_owned()),
+                    tool_name: "read_file".to_owned(),
+                    input: serde_json::json!({ "path": "src/lib.rs" }),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_events_parse_error() {
+        let events = anthropic_model_events_from_sse_text(
+            r#"event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+
+"#,
+        );
+
+        assert_eq!(
+            events,
+            vec![ModelEvent::Failed("Overloaded".to_owned())]
+        );
+    }
+
+    #[test]
+    fn anthropic_config_validates_required_fields() {
+        let empty_key = AnthropicConfig {
+            api_key: String::new(),
+            model: "claude-sonnet-4-20250514".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            max_tokens: 4096,
+        };
+        assert!(
+            empty_key
+                .validate()
+                .expect_err("empty key should fail")
+                .to_string()
+                .contains("ANTHROPIC_API_KEY")
+        );
+
+        let empty_model = AnthropicConfig {
+            api_key: "sk-key".to_owned(),
+            model: String::new(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            max_tokens: 4096,
+        };
+        assert!(
+            empty_model
+                .validate()
+                .expect_err("empty model should fail")
+                .to_string()
+                .contains("ANTHROPIC_MODEL")
+        );
+    }
+
+    #[test]
+    fn anthropic_retryable_errors_report_attempt_count() {
+        let error = AnthropicRequestError::new(
+            "Anthropic Messages API returned 504 Gateway Timeout".to_owned(),
+            true,
+        )
+        .into_anyhow(6);
+
+        assert_eq!(
+            error.to_string(),
+            "Anthropic Messages API returned 504 Gateway Timeout after 6 attempts"
         );
     }
 }

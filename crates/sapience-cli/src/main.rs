@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use crossterm::cursor::MoveLeft;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
-use sapience_model::{ModelClient, OpenAiModelClient};
+use sapience_model::{AnthropicModelClient, ModelClient, OpenAiModelClient};
 use sapience_protocol::{SessionId, TurnEvent, UserInput};
 use sapience_runtime::{RunningTurn, Runtime, RuntimeOptions, RuntimeSession};
 use sapience_tools::{
@@ -78,6 +78,9 @@ fn build_runtime(
         .expect("validated config should always contain a provider")
     {
         ModelProvider::OpenAi => Box::new(OpenAiModelClient::new(config.openai.resolve())?),
+        ModelProvider::Anthropic => {
+            Box::new(AnthropicModelClient::new(config.anthropic.resolve())?)
+        }
     };
 
     Ok(Runtime::new_with_options(
@@ -1290,8 +1293,8 @@ mod tests {
         CliArgs, EventPrinter, OutputFormat, ReplAction, build_tool_registry, char_display_width,
         collect_git_diff_for_prediction, ensure_clean_worktree, load_cli_prompt,
         load_swe_bench_instances, parse_cli_args, parse_repl_action, prompt_from_args,
-        reset_swe_bench_worktree, resolve_swe_bench_instance_workspace, resolve_workspace_root,
-        validate_cli_args, write_swe_bench_prediction,
+        resolve_swe_bench_instance_workspace, resolve_workspace_root, validate_cli_args,
+        write_swe_bench_prediction,
     };
     use crate::config::Toolset;
     use sapience_protocol::{TurnEvent, TurnId};

@@ -95,9 +95,10 @@ crates/
 
 The CLI looks for `config.toml` at `~/.minicodex/config.toml`.
 
-`EchoModelClient` is no longer used by the CLI. You must configure `OpenAI`.
+`EchoModelClient` is no longer used by the CLI. You must configure a model provider
+(`openai` or `anthropic`).
 
-Example:
+Example (OpenAI):
 
 ```toml
 [model]
@@ -117,6 +118,18 @@ model = "gpt-5.4-mini"
 base_url = "https://api.openai.com/v1"
 reasoning_effort = "xhigh"
 text_verbosity = "low"
+```
+
+Example (Anthropic):
+
+```toml
+[model]
+provider = "anthropic"
+
+[anthropic]
+api_key = "sk-ant-..."
+model = "claude-sonnet-4-20250514"
+base_url = "https://api.anthropic.com"
 ```
 
 `tools.toolset` selects one built-in edit/navigation interface:
@@ -172,7 +185,9 @@ Set `runtime.log_request = true` to append each model API request to
 `runtime.request_log_path` values are resolved under `~/.minicodex`; absolute paths are
 used as-is.
 
-Environment variables still override file-backed OpenAI settings:
+Environment variables still override file-backed settings:
+
+OpenAI:
 
 - `OPENAI_API_KEY`
 - `OPENAI_MODEL`
@@ -180,7 +195,14 @@ Environment variables still override file-backed OpenAI settings:
 - `OPENAI_REASONING_EFFORT`: one of `none`, `low`, `medium`, `high`, or `xhigh`
 - `OPENAI_TEXT_VERBOSITY`: one of `low`, `medium`, or `high`
 
-If `model.provider` is omitted but an `api_key` is present after env overrides, the CLI infers `openai`.
+Anthropic:
+
+- `ANTHROPIC_API_KEY`
+- `ANTHROPIC_MODEL`
+- `ANTHROPIC_BASE_URL`
+
+If `model.provider` is omitted, the CLI infers the provider from whichever API key is
+present (`OPENAI_API_KEY` → `openai`, `ANTHROPIC_API_KEY` → `anthropic`).
 
 ## Project quality gates
 
