@@ -1347,17 +1347,11 @@ impl AnthropicStreamState {
         }
     }
 
-    fn handle_message_start(data: &str) -> Result<AnthropicStreamAction> {
-        let payload: serde_json::Value = serde_json::from_str(data)
-            .with_context(|| format!("failed to parse Anthropic message_start: {data}"))?;
-
-        let events = payload
-            .get("message")
-            .and_then(|m| m.get("id"))
-            .and_then(serde_json::Value::as_str)
-            .map_or_else(Vec::new, |id| vec![ModelEvent::ResponseCreated(id.to_owned())]);
-
-        Ok(AnthropicStreamAction::Continue(events))
+    fn handle_message_start(_data: &str) -> Result<AnthropicStreamAction> {
+        // Anthropic does not support server-side continuation via response IDs.
+        // Emitting ResponseCreated would cause the runtime to switch to
+        // incremental-only messages, dropping all prior conversation context.
+        Ok(AnthropicStreamAction::Continue(Vec::new()))
     }
 
     fn handle_content_block_start(&mut self, data: &str) -> Result<AnthropicStreamAction> {
@@ -2207,7 +2201,6 @@ data: {"type":"message_stop"}
         assert_eq!(
             events,
             vec![
-                ModelEvent::ResponseCreated("msg_123".to_owned()),
                 ModelEvent::MessageDelta("Hello".to_owned()),
                 ModelEvent::MessageDelta(" world".to_owned()),
                 ModelEvent::Completed("Hello world".to_owned()),
@@ -2238,14 +2231,11 @@ data: {"type":"content_block_stop","index":0}
 
         assert_eq!(
             events,
-            vec![
-                ModelEvent::ResponseCreated("msg_456".to_owned()),
-                ModelEvent::ToolCallRequested(ToolCall {
-                    id: ToolCallId("toolu_abc".to_owned()),
-                    tool_name: "read_file".to_owned(),
-                    input: serde_json::json!({ "path": "src/lib.rs" }),
-                }),
-            ]
+            vec![ModelEvent::ToolCallRequested(ToolCall {
+                id: ToolCallId("toolu_abc".to_owned()),
+                tool_name: "read_file".to_owned(),
+                input: serde_json::json!({ "path": "src/lib.rs" }),
+            }),]
         );
     }
 
