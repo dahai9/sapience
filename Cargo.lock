@@ -1067,6 +1067,7 @@ dependencies = [
  "sapience-runtime",
  "sapience-tools",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-stream",

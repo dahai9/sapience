@@ -22,6 +22,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 pub use context::{ContextManager, DefaultContextManager, PromptBundle};
 
 pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../prompt/prompt5.5.md");
+const DEFAULT_MAX_MODEL_ITERATIONS: usize = 128;
 
 /// Coordinates model execution and tool access for a single local runtime.
 pub struct Runtime<M> {
@@ -30,6 +31,7 @@ pub struct Runtime<M> {
     workspace_root: PathBuf,
     base_instruction: String,
     request_log_path: Option<PathBuf>,
+    max_model_iterations: usize,
     next_turn_ordinal: AtomicU64,
 }
 
@@ -40,6 +42,8 @@ pub struct RuntimeOptions {
     pub base_instruction: Option<String>,
     /// File that receives one pretty-printed normalized model request per API call.
     pub request_log_path: Option<PathBuf>,
+    /// Maximum model requests allowed in a single turn.
+    pub max_model_iterations: Option<usize>,
 }
 
 impl<M> Runtime<M>
@@ -73,6 +77,9 @@ where
                 .base_instruction
                 .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_owned()),
             request_log_path: options.request_log_path,
+            max_model_iterations: options
+                .max_model_iterations
+                .unwrap_or(DEFAULT_MAX_MODEL_ITERATIONS),
             next_turn_ordinal: AtomicU64::new(1),
         }
     }
@@ -86,6 +93,7 @@ where
             self.workspace_root.clone(),
             self.base_instruction.clone(),
             self.request_log_path.clone(),
+            self.max_model_iterations,
             session_id,
         )
     }
@@ -123,6 +131,7 @@ where
             tool_context: ToolContext::new(self.workspace_root.clone()),
             session_state: None,
             request_log_path: self.request_log_path.clone(),
+            max_model_iterations: self.max_model_iterations,
             event_sender: sender,
         });
 
@@ -183,6 +192,7 @@ pub struct RuntimeSession<M> {
     workspace_root: PathBuf,
     base_instruction: String,
     request_log_path: Option<PathBuf>,
+    max_model_iterations: usize,
     session_id: SessionId,
     next_turn_ordinal: AtomicU64,
     state: Arc<Mutex<RuntimeSessionState>>,
@@ -198,6 +208,7 @@ where
         workspace_root: PathBuf,
         base_instruction: String,
         request_log_path: Option<PathBuf>,
+        max_model_iterations: usize,
         session_id: SessionId,
     ) -> Self {
         Self {
@@ -206,6 +217,7 @@ where
             workspace_root: workspace_root.clone(),
             base_instruction,
             request_log_path,
+            max_model_iterations,
             session_id,
             next_turn_ordinal: AtomicU64::new(1),
             state: Arc::new(Mutex::new(RuntimeSessionState::new(workspace_root))),
@@ -258,6 +270,7 @@ where
             tool_context,
             session_state: Some(Arc::clone(&self.state)),
             request_log_path: self.request_log_path.clone(),
+            max_model_iterations: self.max_model_iterations,
             event_sender: sender,
         });
 
@@ -289,9 +302,12 @@ struct ActiveTurn<M> {
     available_tools: Vec<ModelToolSpec>,
     context_manager: DefaultContextManager,
     tool_context: ToolContext,
+    previous_response_id: Option<String>,
+    incremental_model_messages: Vec<ModelMessage>,
     next_call_ordinal: u64,
     session_state: Option<Arc<Mutex<RuntimeSessionState>>>,
     request_log_path: Option<PathBuf>,
+    max_model_iterations: usize,
     event_sender: mpsc::Sender<TurnEvent>,
 }
 
@@ -307,6 +323,7 @@ struct ActiveTurnInit<M> {
     tool_context: ToolContext,
     session_state: Option<Arc<Mutex<RuntimeSessionState>>>,
     request_log_path: Option<PathBuf>,
+    max_model_iterations: usize,
     event_sender: mpsc::Sender<TurnEvent>,
 }
 
@@ -340,9 +357,12 @@ where
             available_tools,
             context_manager,
             tool_context: init.tool_context,
+            previous_response_id: None,
+            incremental_model_messages: Vec::new(),
             next_call_ordinal: 1,
             session_state: init.session_state,
             request_log_path: init.request_log_path,
+            max_model_iterations: init.max_model_iterations,
             event_sender: init.event_sender,
         }
     }
@@ -355,10 +375,35 @@ where
         })
         .await?;
 
+        let mut model_iteration_count = 0usize;
         loop {
-            let prompt = self
-                .context_manager
-                .build_prompt(&self.conversation_messages, &self.available_tools)?;
+            model_iteration_count += 1;
+            if model_iteration_count > self.max_model_iterations {
+                self.send_event(TurnEvent::TurnFailed {
+                    turn_id: self.turn_id.clone(),
+                    message: format!(
+                        "maximum model iterations exceeded after {} requests",
+                        self.max_model_iterations
+                    ),
+                })
+                .await?;
+                return Ok(());
+            }
+
+            let (request_messages, previous_response_id) =
+                if let Some(previous_response_id) = self.previous_response_id.as_deref() {
+                    (
+                        self.incremental_model_messages.as_slice(),
+                        Some(previous_response_id),
+                    )
+                } else {
+                    (self.conversation_messages.as_slice(), None)
+                };
+            let prompt = self.context_manager.build_prompt(
+                request_messages,
+                &self.available_tools,
+                previous_response_id,
+            )?;
             self.send_event(TurnEvent::PromptBuilt {
                 turn_id: self.turn_id.clone(),
                 message_count: prompt.message_count,
@@ -374,7 +419,9 @@ where
 
             while let Some(model_event) = model_stream.next().await {
                 match model_event {
-                    ModelEvent::ResponseCreated(_) => {}
+                    ModelEvent::ResponseCreated(response_id) => {
+                        self.previous_response_id = Some(response_id);
+                    }
                     ModelEvent::MessageDelta(delta) => {
                         assistant_output.push_str(&delta);
                         self.send_event(TurnEvent::MessageDelta {
@@ -502,6 +549,9 @@ where
         .await?;
         self.conversation_messages
             .push(ModelMessage::ToolResult(result.clone()));
+        if self.previous_response_id.is_some() {
+            self.incremental_model_messages = vec![ModelMessage::ToolResult(result)];
+        }
 
         Ok(())
     }
@@ -569,6 +619,7 @@ fn append_request_log(
         "session_id": session_id.0,
         "turn_id": turn_id.0,
         "message_count": request.messages.len(),
+        "previous_response_id": request.previous_response_id.as_deref(),
         "available_tools": request
             .available_tools
             .iter()
@@ -975,6 +1026,7 @@ mod tests {
             RuntimeOptions {
                 base_instruction: None,
                 request_log_path: Some(log_path.clone()),
+                max_model_iterations: None,
             },
         );
 
@@ -997,7 +1049,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_continues_tool_loop_with_manual_function_call_history() {
+    async fn runtime_continues_tool_loop_with_previous_response_id() {
         let tempdir = tempdir().expect("tempdir should be created");
         fs::write(tempdir.path().join("notes.txt"), "hello\nworld\n")
             .expect("fixture should be written");
@@ -1022,7 +1074,7 @@ mod tests {
             events[5],
             TurnEvent::PromptBuilt {
                 turn_id: sapience_protocol::TurnId("turn-1".to_owned()),
-                message_count: 4,
+                message_count: 1,
                 available_tool_count: 1,
                 project_instruction_path: None,
             }
@@ -1030,21 +1082,53 @@ mod tests {
 
         let requests = runtime.model_client.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].previous_response_id, None);
+        assert_eq!(
+            requests[1].previous_response_id.as_deref(),
+            Some("resp_123")
+        );
         assert!(matches!(
             requests[1].messages.as_slice(),
-            [
-                ModelMessage::System(_),
-                ModelMessage::User(_),
-                ModelMessage::ToolCall(call),
-                ModelMessage::ToolResult(result),
-            ] if call.tool_name == "read_file"
-                    && call.id.0 == "call_openai_1"
-                    && call.input == serde_json::json!({ "path": "notes.txt" })
-                    && result.tool_name == "read_file"
+            [ModelMessage::ToolResult(result)]
+                if result.tool_name == "read_file"
                     && result.tool_call_id.0 == "call_openai_1"
                     && result.output_text == "1: hello\n2: world"
         ));
+    }
+
+    #[tokio::test]
+    async fn runtime_fails_when_model_iteration_limit_is_exceeded() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        fs::write(tempdir.path().join("notes.txt"), "hello\nworld\n")
+            .expect("fixture should be written");
+        let model = ScriptedModelClient::new(vec![
+            vec![ModelEvent::ToolCallRequested(ToolCall {
+                id: ToolCallId("call_openai_1".to_owned()),
+                tool_name: "read_file".to_owned(),
+                input: serde_json::json!({ "path": "notes.txt" }),
+            })],
+            vec![ModelEvent::Completed("should not be requested".to_owned())],
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(ReadFileTool);
+        let runtime = Runtime::new_with_options(
+            model,
+            tools,
+            tempdir.path().to_path_buf(),
+            RuntimeOptions {
+                base_instruction: None,
+                request_log_path: None,
+                max_model_iterations: Some(1),
+            },
+        );
+
+        let events = collect_events(&runtime).await;
+
+        assert!(matches!(
+            events.last(),
+            Some(TurnEvent::TurnFailed { message, .. })
+                if message == "maximum model iterations exceeded after 1 requests"
+        ));
+        assert_eq!(runtime.model_client.requests().len(), 1);
     }
 
     #[tokio::test]

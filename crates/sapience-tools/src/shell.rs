@@ -11,7 +11,7 @@ use crate::shared::{relative_display_path, resolve_workspace_path, workspace_roo
 use crate::{Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-const MAX_TIMEOUT_MS: u64 = 120_000;
+const MAX_TIMEOUT_MS: u64 = 600_000;
 const MAX_OUTPUT_BYTES: usize = 20_000;
 
 /// Executes a non-interactive shell command inside the workspace.
@@ -57,7 +57,7 @@ impl Tool for ExecCommandTool {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_TIMEOUT_MS,
-                        "description": "Command timeout in milliseconds. Defaults to 30000.",
+                        "description": "Command timeout in milliseconds. Defaults to 30000. Use a larger value for full test suites.",
                     }
                 },
                 "required": ["cmd"],
@@ -170,18 +170,41 @@ fn shell_command(cmd: &str) -> Command {
     }
 }
 
-fn truncate_output(mut text: String) -> (String, bool) {
+fn truncate_output(text: String) -> (String, bool) {
     if text.len() <= MAX_OUTPUT_BYTES {
         return (text, false);
     }
 
-    let mut end = MAX_OUTPUT_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    let head_budget = MAX_OUTPUT_BYTES / 2;
+    let tail_budget = MAX_OUTPUT_BYTES - head_budget;
+    let head_end = floor_char_boundary(&text, head_budget);
+    let tail_start = ceil_char_boundary(&text, text.len().saturating_sub(tail_budget));
+    let omitted_bytes = tail_start.saturating_sub(head_end);
+
+    (
+        format!(
+            "{}\n[output truncated: omitted {omitted_bytes} bytes]\n{}",
+            &text[..head_end],
+            &text[tail_start..]
+        ),
+        true,
+    )
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
     }
-    text.truncate(end);
-    text.push_str("\n[output truncated]");
-    (text, true)
+    index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 fn strip_osc_sequences(text: &str) -> String {
@@ -334,6 +357,42 @@ mod tests {
         assert!(!result.success);
         assert_eq!(result.output_text, "command timed out after 1 ms");
         assert_eq!(result.metadata["timed_out"], true);
+    }
+
+    #[tokio::test]
+    async fn exec_command_preserves_head_and_tail_when_output_is_truncated() {
+        let tempdir = tempdir().expect("tempdir should be created");
+
+        let result = ExecCommandTool
+            .invoke(
+                context(tempdir.path()),
+                serde_json::json!({
+                    "cmd": "printf 'START'; yes middle | head -c 25000; printf 'END'",
+                }),
+            )
+            .await
+            .expect("exec_command should run");
+
+        assert!(result.success);
+        assert_eq!(result.metadata["truncated"], true);
+        assert!(result.output_text.starts_with("START"));
+        assert!(result.output_text.contains("[output truncated: omitted"));
+        assert!(result.output_text.ends_with("END"));
+    }
+
+    #[test]
+    fn truncates_output_on_utf8_boundaries() {
+        let text = format!(
+            "START{}END",
+            std::iter::repeat_n("读", super::MAX_OUTPUT_BYTES).collect::<String>()
+        );
+
+        let (truncated, was_truncated) = super::truncate_output(text);
+
+        assert!(was_truncated);
+        assert!(truncated.starts_with("START"));
+        assert!(truncated.ends_with("END"));
+        assert!(truncated.contains("[output truncated: omitted"));
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub trait ContextManager: Send + Sync {
         &self,
         conversation_messages: &[ModelMessage],
         available_tools: &[ModelToolSpec],
+        previous_response_id: Option<&str>,
     ) -> Result<PromptBundle>;
 }
 
@@ -82,24 +83,33 @@ impl ContextManager for DefaultContextManager {
         &self,
         conversation_messages: &[ModelMessage],
         available_tools: &[ModelToolSpec],
+        previous_response_id: Option<&str>,
     ) -> Result<PromptBundle> {
-        let project_instructions = self.load_project_instructions();
-        let system_message = build_system_message(
-            &self.base_instruction,
-            project_instructions
-                .as_ref()
-                .map(|(_, instructions)| instructions.as_str()),
-        );
+        let project_instructions = previous_response_id
+            .is_none()
+            .then(|| self.load_project_instructions())
+            .flatten();
+        let messages = if previous_response_id.is_some() {
+            conversation_messages.to_vec()
+        } else {
+            let system_message = build_system_message(
+                &self.base_instruction,
+                project_instructions
+                    .as_ref()
+                    .map(|(_, instructions)| instructions.as_str()),
+            );
 
-        let mut messages = Vec::with_capacity(conversation_messages.len() + 1);
-        messages.push(ModelMessage::System(system_message));
-        messages.extend_from_slice(conversation_messages);
+            let mut messages = Vec::with_capacity(conversation_messages.len() + 1);
+            messages.push(ModelMessage::System(system_message));
+            messages.extend_from_slice(conversation_messages);
+            messages
+        };
 
         Ok(PromptBundle {
             request: ModelRequest {
                 messages: messages.clone(),
                 available_tools: available_tools.to_vec(),
-                previous_response_id: None,
+                previous_response_id: previous_response_id.map(str::to_owned),
             },
             message_count: messages.len(),
             available_tool_count: available_tools.len(),
@@ -159,6 +169,7 @@ mod tests {
                         "additionalProperties": false
                     }),
                 }],
+                None,
             )
             .expect("prompt should build");
 
@@ -184,7 +195,11 @@ mod tests {
         let manager = DefaultContextManager::new(tempdir.path().to_path_buf());
 
         let bundle = manager
-            .build_prompt(&[ModelMessage::User("inspect the repo".to_owned())], &[])
+            .build_prompt(
+                &[ModelMessage::User("inspect the repo".to_owned())],
+                &[],
+                None,
+            )
             .expect("prompt should build");
 
         assert_eq!(bundle.project_instruction_path, None);
@@ -203,7 +218,11 @@ mod tests {
         );
 
         let bundle = manager
-            .build_prompt(&[ModelMessage::User("inspect the repo".to_owned())], &[])
+            .build_prompt(
+                &[ModelMessage::User("inspect the repo".to_owned())],
+                &[],
+                None,
+            )
             .expect("prompt should build");
 
         match &bundle.request.messages[0] {
@@ -220,7 +239,11 @@ mod tests {
         let manager = DefaultContextManager::new(tempdir.path().to_path_buf());
 
         let bundle = manager
-            .build_prompt(&[ModelMessage::User("inspect the repo".to_owned())], &[])
+            .build_prompt(
+                &[ModelMessage::User("inspect the repo".to_owned())],
+                &[],
+                None,
+            )
             .expect("prompt should still build");
 
         assert_eq!(bundle.project_instruction_path, None);
@@ -228,5 +251,44 @@ mod tests {
             ModelMessage::System(text) => assert_eq!(text, DEFAULT_SYSTEM_PROMPT),
             other => panic!("expected system message, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn build_prompt_with_previous_response_id_sends_incremental_messages_only() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        fs::write(
+            tempdir.path().join("AGENTS.md"),
+            "# Repo Rules\nAlways inspect before editing.\n",
+        )
+        .expect("agents file should be written");
+        let manager = DefaultContextManager::new(tempdir.path().to_path_buf());
+
+        let bundle = manager
+            .build_prompt(
+                &[ModelMessage::ToolResult(
+                    sapience_protocol::ToolCallResult {
+                        tool_call_id: sapience_protocol::ToolCallId("call-1".to_owned()),
+                        tool_name: "read_file".to_owned(),
+                        success: true,
+                        output_text: "1: hello".to_owned(),
+                        metadata: serde_json::json!({}),
+                    },
+                )],
+                &[],
+                Some("resp_123"),
+            )
+            .expect("prompt should build");
+
+        assert_eq!(bundle.message_count, 1);
+        assert_eq!(bundle.project_instruction_path, None);
+        assert_eq!(
+            bundle.request.previous_response_id.as_deref(),
+            Some("resp_123")
+        );
+        assert!(matches!(
+            bundle.request.messages.as_slice(),
+            [ModelMessage::ToolResult(result)]
+                if result.tool_call_id.0 == "call-1" && result.output_text == "1: hello"
+        ));
     }
 }

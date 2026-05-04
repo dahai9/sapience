@@ -128,6 +128,10 @@ pub struct OpenAiConfig {
     pub model: String,
     /// Base URL for OpenAI-compatible endpoints.
     pub base_url: String,
+    /// Optional reasoning effort for reasoning-capable models.
+    pub reasoning_effort: Option<String>,
+    /// Optional text verbosity for GPT-5 series models.
+    pub text_verbosity: Option<String>,
 }
 
 impl OpenAiConfig {
@@ -138,6 +142,8 @@ impl OpenAiConfig {
             api_key: String::new(),
             model: "gpt-5.4-mini".to_owned(),
             base_url: "https://api.openai.com/v1".to_owned(),
+            reasoning_effort: None,
+            text_verbosity: None,
         }
     }
 
@@ -163,6 +169,14 @@ impl OpenAiConfig {
             self.base_url = base_url;
         }
 
+        if let Ok(reasoning_effort) = env::var("OPENAI_REASONING_EFFORT") {
+            self.reasoning_effort = Some(reasoning_effort);
+        }
+
+        if let Ok(text_verbosity) = env::var("OPENAI_TEXT_VERBOSITY") {
+            self.text_verbosity = Some(text_verbosity);
+        }
+
         Ok(())
     }
 
@@ -180,8 +194,35 @@ impl OpenAiConfig {
             bail!("OPENAI_BASE_URL must not be empty");
         }
 
+        if let Some(reasoning_effort) = &self.reasoning_effort {
+            validate_enum(
+                "OPENAI_REASONING_EFFORT",
+                reasoning_effort,
+                &["none", "low", "medium", "high", "xhigh"],
+            )?;
+        }
+
+        if let Some(text_verbosity) = &self.text_verbosity {
+            validate_enum(
+                "OPENAI_TEXT_VERBOSITY",
+                text_verbosity,
+                &["low", "medium", "high"],
+            )?;
+        }
+
         Ok(())
     }
+}
+
+fn validate_enum(name: &str, value: &str, allowed: &[&str]) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("{name} must not be empty");
+    }
+    if allowed.contains(&value) {
+        return Ok(());
+    }
+
+    bail!("{name} must be one of: {}", allowed.join(", "))
 }
 
 /// A real model client backed by the `OpenAI` Responses API.
@@ -237,6 +278,18 @@ impl OpenAiModelClient {
 
         if let Some(previous_response_id) = request.previous_response_id {
             body["previous_response_id"] = serde_json::Value::String(previous_response_id);
+        }
+
+        if let Some(reasoning_effort) = &self.config.reasoning_effort {
+            body["reasoning"] = serde_json::json!({
+                "effort": reasoning_effort,
+            });
+        }
+
+        if let Some(text_verbosity) = &self.config.text_verbosity {
+            body["text"] = serde_json::json!({
+                "verbosity": text_verbosity,
+            });
         }
 
         body
@@ -1002,6 +1055,7 @@ mod tests {
             api_key: "test-key".to_owned(),
             model: "gpt-5.4-mini".to_owned(),
             base_url: "https://api.openai.com/v1".to_owned(),
+            ..OpenAiConfig::with_defaults()
         })
         .expect("client should build");
         let body = client.build_request_body(ModelRequest {
@@ -1039,6 +1093,7 @@ mod tests {
             api_key: "test-key".to_owned(),
             model: "gpt-5.4-mini".to_owned(),
             base_url: "https://api.openai.com/v1".to_owned(),
+            ..OpenAiConfig::with_defaults()
         })
         .expect("client should build");
 
@@ -1102,6 +1157,7 @@ mod tests {
             api_key: "test-key".to_owned(),
             model: "gpt-5.4-mini".to_owned(),
             base_url: "https://api.openai.com/v1".to_owned(),
+            ..OpenAiConfig::with_defaults()
         })
         .expect("client should build");
 
@@ -1126,6 +1182,60 @@ mod tests {
             1
         );
         assert_eq!(body["input"][0]["type"], "function_call_output");
+    }
+
+    #[test]
+    fn openai_request_body_includes_reasoning_and_verbosity_when_configured() {
+        let client = OpenAiModelClient::new(OpenAiConfig {
+            api_key: "test-key".to_owned(),
+            model: "gpt-5.5".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            reasoning_effort: Some("xhigh".to_owned()),
+            text_verbosity: Some("low".to_owned()),
+        })
+        .expect("client should build");
+
+        let body = client.build_request_body(ModelRequest {
+            messages: vec![ModelMessage::User("fix the bug".to_owned())],
+            previous_response_id: None,
+            available_tools: Vec::new(),
+        });
+
+        assert_eq!(body["reasoning"]["effort"], "xhigh");
+        assert_eq!(body["text"]["verbosity"], "low");
+    }
+
+    #[test]
+    fn openai_config_rejects_invalid_reasoning_and_verbosity() {
+        let invalid_reasoning = OpenAiConfig {
+            api_key: "test-key".to_owned(),
+            model: "gpt-5.5".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            reasoning_effort: Some("maximum".to_owned()),
+            text_verbosity: None,
+        };
+        assert!(
+            invalid_reasoning
+                .validate()
+                .expect_err("invalid reasoning effort should fail")
+                .to_string()
+                .contains("OPENAI_REASONING_EFFORT")
+        );
+
+        let invalid_verbosity = OpenAiConfig {
+            api_key: "test-key".to_owned(),
+            model: "gpt-5.5".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            reasoning_effort: None,
+            text_verbosity: Some("chatty".to_owned()),
+        };
+        assert!(
+            invalid_verbosity
+                .validate()
+                .expect_err("invalid verbosity should fail")
+                .to_string()
+                .contains("OPENAI_TEXT_VERBOSITY")
+        );
     }
 
     #[test]

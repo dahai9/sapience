@@ -82,6 +82,8 @@ pub struct RuntimeFileConfig {
     pub log_request: bool,
     #[serde(default)]
     pub request_log_path: Option<PathBuf>,
+    #[serde(default)]
+    pub max_model_iterations: Option<usize>,
 }
 
 impl RuntimeFileConfig {
@@ -161,6 +163,10 @@ impl RuntimeFileConfig {
             anyhow::bail!("runtime.request_log_path must not be empty");
         }
 
+        if self.max_model_iterations == Some(0) {
+            anyhow::bail!("runtime.max_model_iterations must be greater than 0");
+        }
+
         Ok(())
     }
 }
@@ -198,6 +204,10 @@ pub struct OpenAiFileConfig {
     pub model: String,
     #[serde(default = "default_openai_base_url")]
     pub base_url: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub text_verbosity: Option<String>,
 }
 
 impl Default for OpenAiFileConfig {
@@ -206,6 +216,8 @@ impl Default for OpenAiFileConfig {
             api_key: None,
             model: default_openai_model(),
             base_url: default_openai_base_url(),
+            reasoning_effort: None,
+            text_verbosity: None,
         }
     }
 }
@@ -218,6 +230,8 @@ impl OpenAiFileConfig {
         }
         config.model.clone_from(&self.model);
         config.base_url.clone_from(&self.base_url);
+        config.reasoning_effort.clone_from(&self.reasoning_effort);
+        config.text_verbosity.clone_from(&self.text_verbosity);
         let _ = config.apply_env_overrides();
 
         self.api_key = if config.api_key.is_empty() {
@@ -227,6 +241,8 @@ impl OpenAiFileConfig {
         };
         self.model = config.model;
         self.base_url = config.base_url;
+        self.reasoning_effort = config.reasoning_effort;
+        self.text_verbosity = config.text_verbosity;
     }
 
     pub fn resolve(self) -> OpenAiConfig {
@@ -236,6 +252,8 @@ impl OpenAiFileConfig {
         }
         config.model = self.model;
         config.base_url = self.base_url;
+        config.reasoning_effort = self.reasoning_effort;
+        config.text_verbosity = self.text_verbosity;
         config
     }
 }
@@ -304,11 +322,14 @@ toolset = "codex"
 base_instruction = "base.md"
 log_request = true
 request_log_path = "api-requests.jsonl"
+max_model_iterations = 256
 
 [openai]
 api_key = "test-key"
 model = "gpt-5.4"
 base_url = "https://example.com/v1"
+reasoning_effort = "xhigh"
+text_verbosity = "low"
 "#,
         )
         .expect("config should be written");
@@ -325,10 +346,16 @@ base_url = "https://example.com/v1"
             config.runtime.request_log_path.as_deref(),
             Some(std::path::Path::new("api-requests.jsonl"))
         );
+        assert_eq!(config.runtime.max_model_iterations, Some(256));
         assert_eq!(config.tools.toolset, Toolset::Codex);
         assert_eq!(config.openai.api_key.as_deref(), Some("test-key"));
         assert_eq!(config.openai.model, "gpt-5.4");
         assert_eq!(config.openai.base_url, "https://example.com/v1");
+        assert_eq!(config.openai.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(config.openai.text_verbosity.as_deref(), Some("low"));
+        let resolved = config.openai.resolve();
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(resolved.text_verbosity.as_deref(), Some("low"));
     }
 
     #[test]
@@ -380,6 +407,7 @@ model = "gpt-5.4"
             base_instruction: None,
             log_request: true,
             request_log_path: None,
+            max_model_iterations: None,
         };
         let config_dir = std::path::Path::new("/home/example/.minicodex");
 
@@ -396,6 +424,7 @@ model = "gpt-5.4"
             base_instruction: None,
             log_request: true,
             request_log_path: Some(PathBuf::from("/tmp/sapience-requests.jsonl")),
+            max_model_iterations: None,
         };
         let config_dir = std::path::Path::new("/home/example/.minicodex");
 
@@ -429,6 +458,7 @@ model = "gpt-5.4"
             base_instruction: Some(PathBuf::from("base.md")),
             log_request: false,
             request_log_path: None,
+            max_model_iterations: None,
         };
 
         let instruction = config
@@ -436,5 +466,19 @@ model = "gpt-5.4"
             .expect("configured prompt should resolve");
 
         assert_eq!(instruction, "Configured base instruction.");
+    }
+
+    #[test]
+    fn runtime_rejects_zero_model_iteration_limit() {
+        let config = RuntimeFileConfig {
+            base_instruction: None,
+            log_request: false,
+            request_log_path: None,
+            max_model_iterations: Some(0),
+        };
+
+        let error = config.validate().expect_err("zero limit should fail");
+
+        assert!(error.to_string().contains("runtime.max_model_iterations"));
     }
 }

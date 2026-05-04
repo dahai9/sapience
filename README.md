@@ -109,11 +109,14 @@ toolset = "swe"
 [runtime]
 base_instruction = "/path/to/custom/base-instruction.md"
 log_request = false
+max_model_iterations = 256
 
 [openai]
 api_key = "sk-..."
 model = "gpt-5.4-mini"
 base_url = "https://api.openai.com/v1"
+reasoning_effort = "xhigh"
+text_verbosity = "low"
 ```
 
 `tools.toolset` selects one built-in edit/navigation interface:
@@ -122,12 +125,47 @@ base_url = "https://api.openai.com/v1"
 - `"codex"`: exposes Codex-style workspace tools: `list_files`, `read_file`, `search_text`, and `apply_patch`.
 
 Both toolsets also expose `exec_command` for non-interactive shell commands in the workspace.
+It defaults to a 30 second timeout and accepts `timeout_ms` up to 600000 for full
+test suites. Large stdout/stderr values keep both the beginning and end of the output
+so failure summaries near the tail remain visible.
+
+For automation, pass `--json` or `--output jsonl` before the prompt to stream
+`TurnEvent` values as JSON lines. Batch mode returns a non-zero exit status if the
+turn emits `TurnFailed`. Long benchmark prompts can be supplied with
+`--prompt-file /path/to/task.md`; per-run model-loop budgets can be overridden with
+`--max-model-iterations 256`.
+
+For a SWE-bench-style instance JSON object, pass it directly:
+
+```bash
+cargo run -p sapience-cli -- --workspace /path/to/checkout --json --require-clean-worktree --max-model-iterations 256 --swe-bench-instance instance.json --swe-bench-prediction predictions.jsonl
+```
+
+For a batch of prepared instance checkouts, use a JSONL file or a JSON array. The
+workspace root should contain one checkout directory per `instance_id`; an instance
+can also set a string `workspace` field to override that relative path.
+
+```bash
+cargo run -p sapience-cli -- --json --require-clean-worktree --max-model-iterations 256 --swe-bench-instances verified.jsonl --swe-bench-workspace-root /path/to/checkouts --swe-bench-prediction predictions.jsonl --swe-bench-report report.jsonl
+```
+
+`--swe-bench-prediction` appends a JSONL prediction containing `instance_id`,
+`model_name_or_path`, and the current workspace patch. It uses a temporary git index
+so newly created files are included without mutating the repository index.
+`--swe-bench-report` appends per-instance `completed` / `failed` status records for
+batch runs.
+`--require-clean-worktree` fails before the run if the checkout already has tracked
+or untracked changes, which helps keep predictions from mixing multiple attempts.
 
 If omitted, `tools.toolset` defaults to `"swe"`.
 
 `runtime.base_instruction` points to the Markdown file used as the base system prompt.
 If omitted, the CLI defaults to `crates/sapience-runtime/prompt/prompt5.5.md`.
 Relative paths are resolved under `~/.minicodex`; absolute paths are used as-is.
+
+`runtime.max_model_iterations` bounds the number of model requests inside one turn.
+It defaults to 128. Raise it for SWE-bench-style repair runs that need many inspect,
+edit, and test cycles; setting it to 0 is rejected.
 
 Set `runtime.log_request = true` to append each model API request to
 `~/.minicodex/requests.jsonl` as a pretty-printed JSON object. Relative
@@ -139,6 +177,8 @@ Environment variables still override file-backed OpenAI settings:
 - `OPENAI_API_KEY`
 - `OPENAI_MODEL`
 - `OPENAI_BASE_URL`
+- `OPENAI_REASONING_EFFORT`: one of `none`, `low`, `medium`, `high`, or `xhigh`
+- `OPENAI_TEXT_VERBOSITY`: one of `low`, `medium`, or `high`
 
 If `model.provider` is omitted but an `api_key` is present after env overrides, the CLI infers `openai`.
 
