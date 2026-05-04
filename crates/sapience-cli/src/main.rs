@@ -13,8 +13,8 @@ use sapience_model::{ModelClient, OpenAiModelClient};
 use sapience_protocol::{SessionId, TurnEvent, UserInput};
 use sapience_runtime::{RunningTurn, Runtime, RuntimeOptions, RuntimeSession};
 use sapience_tools::{
-    ToolRegistry, register_codex_edit_tools, register_codex_read_tools, register_swe_edit_tools,
-    register_swe_read_tools,
+    ToolRegistry, register_codex_edit_tools, register_codex_read_tools, register_shell_tools,
+    register_swe_edit_tools, register_swe_read_tools,
 };
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use unicode_width::UnicodeWidthChar;
@@ -69,6 +69,7 @@ fn build_tool_registry(toolset: Toolset) -> ToolRegistry {
             register_swe_edit_tools(&mut tool_registry);
         }
     }
+    register_shell_tools(&mut tool_registry);
     tool_registry
 }
 
@@ -636,7 +637,13 @@ mod tests {
 
         assert_eq!(
             names,
-            vec!["list_files", "read_file", "search_text", "apply_patch"]
+            vec![
+                "list_files",
+                "read_file",
+                "search_text",
+                "apply_patch",
+                "exec_command"
+            ]
         );
     }
 
@@ -660,7 +667,8 @@ mod tests {
                 "scroll_down",
                 "scroll_up",
                 "list_files",
-                "edit"
+                "edit",
+                "exec_command"
             ]
         );
     }

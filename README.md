@@ -115,10 +115,12 @@ model = "gpt-5.4-mini"
 base_url = "https://api.openai.com/v1"
 ```
 
-`tools.toolset` selects one built-in tool interface:
+`tools.toolset` selects one built-in edit/navigation interface:
 
 - `"swe"`: exposes SWE-agent-style navigation and edit tools: `find_file`, `search_file`, `search_dir`, `open`, `goto`, `scroll_down`, `scroll_up`, and `edit`.
 - `"codex"`: exposes Codex-style workspace tools: `list_files`, `read_file`, `search_text`, and `apply_patch`.
+
+Both toolsets also expose `exec_command` for non-interactive shell commands in the workspace.
 
 If omitted, `tools.toolset` defaults to `"swe"`.
 

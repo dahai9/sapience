@@ -3,6 +3,7 @@
 mod codex;
 mod codex_apply_patch;
 mod shared;
+mod shell;
 mod swe;
 
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ pub use codex::{
     ApplyPatchTool, ListFilesTool, ReadFileTool, SearchTextTool, register_codex_edit_tools,
     register_codex_read_tools,
 };
+pub use shell::{ExecCommandTool, register_shell_tools};
 pub use swe::{
     EditTool, FindFileTool, GotoTool, OpenTool, ScrollDownTool, ScrollUpTool, SearchDirTool,
     SearchFileTool, register_swe_edit_tools, register_swe_read_tools,
