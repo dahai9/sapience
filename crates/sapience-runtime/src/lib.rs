@@ -21,14 +21,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 pub use context::{ContextManager, DefaultContextManager, PromptBundle};
 
-pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = concat!(
-    "You are sapience, a local coding agent operating on a single workspace. ",
-    "Use the available tools to inspect the repository when needed. ",
-    "Use the advertised tool schemas as the source of truth for available read and edit operations. ",
-    "For file edits, prefer the smallest precise change that satisfies the user request. ",
-    "Avoid repeating the same tool call with identical arguments unless new information requires it. ",
-    "Once you have enough information, stop using tools and reply with a concise final answer for the user."
-);
+pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../prompt/prompt5.5.md");
 
 /// Coordinates model execution and tool access for a single local runtime.
 pub struct Runtime<M> {

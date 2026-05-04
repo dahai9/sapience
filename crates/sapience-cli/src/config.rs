@@ -253,7 +253,7 @@ fn default_request_log_path() -> PathBuf {
 }
 
 fn default_base_instruction_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../codex/prompt/prompt5.5.md")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sapience-runtime/prompt/prompt5.5.md")
 }
 
 fn config_dir_from(home_dir: &Path) -> PathBuf {
@@ -407,7 +407,7 @@ model = "gpt-5.4"
     }
 
     #[test]
-    fn runtime_base_instruction_defaults_to_codex_prompt() {
+    fn runtime_base_instruction_defaults_to_runtime_prompt() {
         let config = RuntimeFileConfig::default();
         let config_dir = std::path::Path::new("/home/example/.minicodex");
 
