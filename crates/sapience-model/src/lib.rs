@@ -1108,10 +1108,7 @@ impl AnthropicModelClient {
     }
 
     fn endpoint_url(&self) -> String {
-        format!(
-            "{}/v1/messages",
-            self.config.base_url.trim_end_matches('/')
-        )
+        format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'))
     }
 
     fn build_request_body(&self, request: ModelRequest) -> serde_json::Value {
@@ -1347,6 +1344,7 @@ impl AnthropicStreamState {
         }
     }
 
+    #[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
     fn handle_message_start(_data: &str) -> Result<AnthropicStreamAction> {
         // Anthropic does not support server-side continuation via response IDs.
         // Emitting ResponseCreated would cause the runtime to switch to
@@ -1368,11 +1366,7 @@ impl AnthropicStreamState {
             return Ok(AnthropicStreamAction::Continue(Vec::new()));
         };
 
-        if block
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            == Some("tool_use")
-        {
+        if block.get("type").and_then(serde_json::Value::as_str) == Some("tool_use") {
             let id = block
                 .get("id")
                 .and_then(serde_json::Value::as_str)
@@ -1457,10 +1451,7 @@ impl AnthropicStreamState {
         if let Some(pending) = self.pending_tool_calls.remove(&index) {
             let input: serde_json::Value = serde_json::from_str(&pending.json_accumulator)
                 .with_context(|| {
-                    format!(
-                        "failed to parse Anthropic tool input for {}",
-                        pending.name
-                    )
+                    format!("failed to parse Anthropic tool input for {}", pending.name)
                 })?;
 
             self.terminal_seen = true;
@@ -2248,10 +2239,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}
 "#,
         );
 
-        assert_eq!(
-            events,
-            vec![ModelEvent::Failed("Overloaded".to_owned())]
-        );
+        assert_eq!(events, vec![ModelEvent::Failed("Overloaded".to_owned())]);
     }
 
     #[test]

@@ -272,7 +272,9 @@ fn validate_cli_args(args: &CliArgs) -> Result<()> {
             bail!("--swe-bench-report requires --swe-bench-instances");
         }
         if args.swe_bench_reset_worktree && args.swe_bench_instance.is_none() {
-            bail!("--swe-bench-reset-worktree requires --swe-bench-instance or --swe-bench-instances");
+            bail!(
+                "--swe-bench-reset-worktree requires --swe-bench-instance or --swe-bench-instances"
+            );
         }
     }
     Ok(())
@@ -2053,7 +2055,8 @@ mod tests {
                 "read_file",
                 "search_text",
                 "apply_patch",
-                "exec_command"
+                "exec_command",
+                "write_stdin"
             ]
         );
     }
@@ -2079,7 +2082,8 @@ mod tests {
                 "scroll_up",
                 "list_files",
                 "edit",
-                "exec_command"
+                "exec_command",
+                "write_stdin"
             ]
         );
     }

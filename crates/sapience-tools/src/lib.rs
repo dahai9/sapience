@@ -2,6 +2,8 @@
 
 mod codex;
 mod codex_apply_patch;
+/// PTY-backed interactive shell session management.
+pub mod process_store;
 mod shared;
 mod shell;
 mod swe;
@@ -16,7 +18,7 @@ pub use codex::{
     ApplyPatchTool, ListFilesTool, ReadFileTool, SearchTextTool, register_codex_edit_tools,
     register_codex_read_tools,
 };
-pub use shell::{ExecCommandTool, register_shell_tools};
+pub use shell::{ExecCommandTool, WriteStdinTool, register_shell_tools};
 pub use swe::{
     EditTool, FindFileTool, GotoTool, OpenTool, ScrollDownTool, ScrollUpTool, SearchDirTool,
     SearchFileTool, register_swe_edit_tools, register_swe_read_tools,
@@ -33,9 +35,19 @@ pub struct ToolSpec {
     pub input_schema: serde_json::Value,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct ToolSession {
     viewer_state: Arc<Mutex<ViewerState>>,
+    process_store: Arc<Mutex<process_store::ProcessStore>>,
+}
+
+impl Default for ToolSession {
+    fn default() -> Self {
+        Self {
+            viewer_state: Arc::new(Mutex::new(ViewerState::default())),
+            process_store: Arc::new(Mutex::new(process_store::ProcessStore::new())),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +103,14 @@ impl ToolContext {
             .lock()
             .map(|mut state| update(&mut state))
             .map_err(|_| anyhow!("tool viewer state is poisoned"))
+    }
+
+    /// Returns a mutable guard to the process store for interactive shell sessions.
+    pub fn process_store(&self) -> Result<std::sync::MutexGuard<'_, process_store::ProcessStore>> {
+        self.session
+            .process_store
+            .lock()
+            .map_err(|_| anyhow!("process store is poisoned"))
     }
 }
 

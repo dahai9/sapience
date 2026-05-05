@@ -20,16 +20,108 @@ pub struct ExecCommandTool;
 
 #[derive(Debug, serde::Deserialize)]
 struct ExecCommandInput {
+    #[serde(default)]
     cmd: String,
     #[serde(default)]
     workdir: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// If set, read more output from an existing session instead of starting a new command.
+    #[serde(default)]
+    session_id: Option<String>,
+    /// If set, start an interactive PTY session and return after this many ms.
+    #[serde(default)]
+    yield_time_ms: Option<u64>,
 }
 
 /// Registers shell command execution tools.
 pub fn register_shell_tools(registry: &mut ToolRegistry) {
     registry.register(ExecCommandTool);
+    registry.register(WriteStdinTool);
+}
+
+/// Sends input to an interactive shell session and returns the output.
+#[derive(Debug, Default)]
+pub struct WriteStdinTool;
+
+#[derive(Debug, serde::Deserialize)]
+struct WriteStdinInput {
+    session_id: String,
+    input: String,
+    #[serde(default)]
+    yield_time_ms: Option<u64>,
+}
+
+#[async_trait]
+impl Tool for WriteStdinTool {
+    fn name(&self) -> &'static str {
+        "write_stdin"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name(),
+            description: "Write input to an interactive shell session and return the output. Use exec_command with yield_time_ms first to start a session.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "The session ID returned by exec_command.",
+                    },
+                    "input": {
+                        "type": "string",
+                        "description": "Text to write to the session's stdin. A newline is appended automatically if not present.",
+                    },
+                    "yield_time_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 60000,
+                        "description": "How long to wait (ms) for output after writing. Defaults to 2000.",
+                    }
+                },
+                "required": ["session_id", "input"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn invoke(&self, ctx: ToolContext, input: serde_json::Value) -> Result<ToolResult> {
+        let input: WriteStdinInput = serde_json::from_value(input)
+            .map_err(|error| anyhow!("invalid write_stdin input: {error}"))?;
+
+        if input.session_id.trim().is_empty() {
+            bail!("write_stdin session_id must not be empty");
+        }
+
+        let yield_ms = input.yield_time_ms.unwrap_or(2_000).min(60_000);
+
+        ctx.process_store()?
+            .write_input(&input.session_id, &input.input)?;
+
+        tokio::time::sleep(Duration::from_millis(yield_ms)).await;
+
+        let (text, still_running, exit_code) =
+            ctx.process_store()?.read_output(&input.session_id)?;
+        let success = exit_code.is_none_or(|code| code == 0);
+
+        Ok(ToolResult {
+            success,
+            output_text: if text.is_empty() && !still_running {
+                format!(
+                    "session {} exited with no additional output",
+                    input.session_id
+                )
+            } else {
+                text
+            },
+            metadata: serde_json::json!({
+                "session_id": input.session_id,
+                "still_running": still_running,
+                "exit_code": exit_code,
+            }),
+        })
+    }
 }
 
 #[async_trait]
@@ -41,13 +133,13 @@ impl Tool for ExecCommandTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.name(),
-            description: "Run a non-interactive shell command inside the workspace and return stdout, stderr, and exit status metadata.",
+            description: "Run a shell command inside the workspace. Without yield_time_ms, runs to completion (non-interactive). With yield_time_ms, starts a PTY-backed interactive session and returns a session_id for follow-up input via write_stdin.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "cmd": {
                         "type": "string",
-                        "description": "Shell command to execute.",
+                        "description": "Shell command to execute. Required when starting a new session.",
                     },
                     "workdir": {
                         "type": "string",
@@ -57,10 +149,19 @@ impl Tool for ExecCommandTool {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_TIMEOUT_MS,
-                        "description": "Command timeout in milliseconds. Defaults to 30000. Use a larger value for full test suites.",
+                        "description": "Command timeout in milliseconds. Defaults to 30000.",
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "An existing session ID to read more output from. Mutually exclusive with cmd.",
+                    },
+                    "yield_time_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 60000,
+                        "description": "How long to wait (ms) before returning partial output from a PTY session. Omit for non-interactive mode.",
                     }
                 },
-                "required": ["cmd"],
                 "additionalProperties": false
             }),
         }
@@ -69,68 +170,128 @@ impl Tool for ExecCommandTool {
     async fn invoke(&self, ctx: ToolContext, input: serde_json::Value) -> Result<ToolResult> {
         let input: ExecCommandInput = serde_json::from_value(input)
             .map_err(|error| anyhow!("invalid exec_command input: {error}"))?;
-        if input.cmd.trim().is_empty() {
-            bail!("exec_command cmd must not be empty");
+
+        // Path A: read more output from an existing session.
+        if let Some(session_id) = &input.session_id {
+            if !input.cmd.is_empty() {
+                bail!("session_id and cmd are mutually exclusive");
+            }
+            let (text, still_running, exit_code) = ctx.process_store()?.read_output(session_id)?;
+            let success = exit_code.is_none_or(|code| code == 0);
+            return Ok(ToolResult {
+                success,
+                output_text: if text.is_empty() && !still_running {
+                    format!("session {session_id} exited with no additional output")
+                } else {
+                    text
+                },
+                metadata: serde_json::json!({
+                    "session_id": session_id,
+                    "still_running": still_running,
+                    "exit_code": exit_code,
+                }),
+            });
         }
 
-        let timeout_ms = input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
-            bail!("exec_command timeout_ms must be between 1 and {MAX_TIMEOUT_MS}");
+        if input.cmd.trim().is_empty() {
+            bail!("exec_command cmd must not be empty");
         }
 
         let (workdir, relative_workdir) = resolve_workdir(&ctx, input.workdir.as_deref())?;
         let workdir_display = relative_display_path(&relative_workdir);
 
-        // TODO: route mutating commands through the approval/sandbox layer once Sapience has one.
-        let mut command = shell_command(&input.cmd);
-        command
-            .current_dir(&workdir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        // Path B: start an interactive PTY session.
+        if let Some(yield_ms) = input.yield_time_ms {
+            let session_id = ctx
+                .process_store()?
+                .spawn(&input.cmd, &workdir.to_string_lossy())?;
 
-        let result = match timeout(Duration::from_millis(timeout_ms), command.output()).await {
-            Ok(output) => output?,
-            Err(_) => {
-                return Ok(ToolResult {
-                    success: false,
-                    output_text: format!("command timed out after {timeout_ms} ms"),
-                    metadata: serde_json::json!({
-                        "cmd": input.cmd,
-                        "workdir": workdir_display,
-                        "timeout_ms": timeout_ms,
-                        "timed_out": true,
-                        "exit_code": null,
-                        "stdout": "",
-                        "stderr": "",
-                        "truncated": false,
-                    }),
-                });
-            }
-        };
+            let yield_duration = Duration::from_millis(yield_ms.min(60_000));
+            tokio::time::sleep(yield_duration).await;
 
-        let stdout = strip_osc_sequences(&String::from_utf8_lossy(&result.stdout));
-        let stderr = strip_osc_sequences(&String::from_utf8_lossy(&result.stderr));
-        let (stdout, stdout_truncated) = truncate_output(stdout);
-        let (stderr, stderr_truncated) = truncate_output(stderr);
-        let output_text = render_output(&stdout, &stderr, result.status.code());
+            let (text, still_running, exit_code) = ctx.process_store()?.read_output(&session_id)?;
+            let success = exit_code.is_none_or(|code| code == 0);
+            return Ok(ToolResult {
+                success,
+                output_text: if text.is_empty() && still_running {
+                    format!("session {session_id} started, waiting for output...")
+                } else {
+                    text
+                },
+                metadata: serde_json::json!({
+                    "cmd": input.cmd,
+                    "workdir": workdir_display,
+                    "session_id": session_id,
+                    "still_running": still_running,
+                    "exit_code": exit_code,
+                }),
+            });
+        }
 
-        Ok(ToolResult {
-            success: result.status.success(),
-            output_text,
-            metadata: serde_json::json!({
-                "cmd": input.cmd,
-                "workdir": workdir_display,
-                "timeout_ms": timeout_ms,
-                "timed_out": false,
-                "exit_code": result.status.code(),
-                "stdout": stdout,
-                "stderr": stderr,
-                "truncated": stdout_truncated || stderr_truncated,
-            }),
-        })
+        // Path C: one-shot non-interactive execution (original behavior).
+        run_oneshot(&input.cmd, &workdir, &workdir_display, input.timeout_ms).await
     }
+}
+
+async fn run_oneshot(
+    cmd: &str,
+    workdir: &Path,
+    workdir_display: &str,
+    timeout_ms: Option<u64>,
+) -> Result<ToolResult> {
+    let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        bail!("exec_command timeout_ms must be between 1 and {MAX_TIMEOUT_MS}");
+    }
+
+    let mut command = shell_command(cmd);
+    command
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let result = match timeout(Duration::from_millis(timeout_ms), command.output()).await {
+        Ok(output) => output?,
+        Err(_) => {
+            return Ok(ToolResult {
+                success: false,
+                output_text: format!("command timed out after {timeout_ms} ms"),
+                metadata: serde_json::json!({
+                    "cmd": cmd,
+                    "workdir": workdir_display,
+                    "timeout_ms": timeout_ms,
+                    "timed_out": true,
+                    "exit_code": null,
+                    "stdout": "",
+                    "stderr": "",
+                    "truncated": false,
+                }),
+            });
+        }
+    };
+
+    let stdout = strip_osc_sequences(&String::from_utf8_lossy(&result.stdout));
+    let stderr = strip_osc_sequences(&String::from_utf8_lossy(&result.stderr));
+    let (stdout, stdout_truncated) = truncate_output(stdout);
+    let (stderr, stderr_truncated) = truncate_output(stderr);
+    let output_text = render_output(&stdout, &stderr, result.status.code());
+
+    Ok(ToolResult {
+        success: result.status.success(),
+        output_text,
+        metadata: serde_json::json!({
+            "cmd": cmd,
+            "workdir": workdir_display,
+            "timeout_ms": timeout_ms,
+            "timed_out": false,
+            "exit_code": result.status.code(),
+            "stdout": stdout,
+            "stderr": stderr,
+            "truncated": stdout_truncated || stderr_truncated,
+        }),
+    })
 }
 
 fn resolve_workdir(ctx: &ToolContext, workdir: Option<&str>) -> Result<(PathBuf, PathBuf)> {
@@ -207,7 +368,46 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn strip_osc_sequences(text: &str) -> String {
+#[allow(clippy::while_let_on_iterator)]
+pub fn strip_ansi_sequences(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            // CSI sequences: ESC [ ... final_byte
+            if chars.peek().is_some_and(|next| *next == '[') {
+                chars.next();
+                while let Some(csi_ch) = chars.next() {
+                    if csi_ch.is_ascii_alphabetic() || csi_ch == '@' || csi_ch == '`' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // OSC sequences: ESC ] ... BEL or ESC ] ... ESC \
+            if chars.peek().is_some_and(|next| *next == ']') {
+                chars.next();
+                while let Some(osc_ch) = chars.next() {
+                    if osc_ch == '\u{7}' {
+                        break;
+                    }
+                    if osc_ch == '\u{1b}' && chars.peek().is_some_and(|next| *next == '\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        cleaned.push(ch);
+    }
+
+    cleaned
+}
+
+#[allow(clippy::while_let_on_iterator)]
+pub fn strip_osc_sequences(text: &str) -> String {
     let mut cleaned = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
 
