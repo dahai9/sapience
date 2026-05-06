@@ -92,6 +92,8 @@ pub struct App {
     pub should_quit: bool,
     /// Tick counter for animations.
     pub tick_count: u64,
+    /// Last non-error status message to display.
+    pub notice_message: Option<String>,
     /// Last error message to display.
     pub error_message: Option<String>,
     /// Name of the currently running tool, if any.
@@ -116,6 +118,7 @@ impl App {
             event_tx,
             should_quit: false,
             tick_count: 0,
+            notice_message: None,
             error_message: None,
             active_tool_name: None,
         }
@@ -242,6 +245,19 @@ impl App {
         self.auto_scroll = true;
     }
 
+    /// Clears conversation state after the runtime session is cleared.
+    pub fn clear_session_view(&mut self) {
+        self.messages.clear();
+        self.current_streaming_text.clear();
+        self.active_tool_calls.clear();
+        self.active_tool_name = None;
+        self.state = AppState::Idle;
+        self.scroll_offset = 0;
+        self.auto_scroll = true;
+        self.error_message = None;
+        self.notice_message = Some("Session cleared".to_owned());
+    }
+
     /// Records a submitted prompt for later keyboard recall.
     pub fn record_input_history(&mut self, prompt: &str) {
         if prompt.trim().is_empty() {
@@ -319,6 +335,7 @@ impl App {
             TurnEvent::TurnStarted { .. } => {
                 self.state = AppState::Busy;
                 self.error_message = None;
+                self.notice_message = None;
             }
             TurnEvent::MessageDelta { delta, .. } => {
                 self.current_streaming_text.push_str(&delta);
@@ -405,6 +422,7 @@ impl App {
                     });
                 }
                 self.error_message = Some(message);
+                self.notice_message = None;
                 self.state = AppState::Idle;
             }
         }
@@ -416,7 +434,7 @@ mod tests {
     use sapience_protocol::{ToolCall, ToolCallId, ToolCallResult, TurnEvent, TurnId};
     use tokio::sync::mpsc;
 
-    use super::{App, AppState, MessageRole};
+    use super::{App, AppState, ChatMessage, MessageRole};
 
     #[test]
     fn tool_result_updates_existing_tool_call_message() {
@@ -605,5 +623,34 @@ mod tests {
         assert_eq!(app.messages[0].content, "partial");
         assert_eq!(app.error_message.as_deref(), Some("Turn interrupted"));
         assert!(app.auto_scroll);
+    }
+
+    #[test]
+    fn clear_session_view_resets_conversation_but_keeps_prompt_history() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+        app.record_input_history("remember this");
+        app.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "hello".to_owned(),
+            timestamp: std::time::Instant::now(),
+            tool_call_id: None,
+            tool_input: None,
+            tool_result: None,
+        });
+        app.current_streaming_text = "partial".to_owned();
+        app.active_tool_name = Some("exec_command".to_owned());
+        app.error_message = Some("old error".to_owned());
+        app.state = AppState::Busy;
+
+        app.clear_session_view();
+
+        assert!(app.messages.is_empty());
+        assert_eq!(app.current_streaming_text, "");
+        assert!(app.active_tool_name.is_none());
+        assert!(matches!(app.state, AppState::Idle));
+        assert_eq!(app.notice_message.as_deref(), Some("Session cleared"));
+        assert!(app.error_message.is_none());
+        assert_eq!(app.input_history, vec!["remember this".to_owned()]);
     }
 }

@@ -76,7 +76,16 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         ]));
     }
 
-    // Show error message.
+    // Show status messages.
+    if let Some(notice) = &app.notice_message {
+        lines.push(Line::from(Span::styled(
+            notice.clone(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
     if let Some(err) = &app.error_message {
         lines.push(Line::from(Span::styled(
             format!("Error: {err}"),

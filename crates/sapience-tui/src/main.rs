@@ -30,6 +30,12 @@ use crate::event::{TuiEvent, TurnForwarder, spawn_turn_forwarder};
 
 type Tui = Terminal<CrosstermBackend<Stdout>>;
 
+#[derive(Debug, Eq, PartialEq)]
+enum TuiCommand {
+    Clear,
+    Quit,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = parse_args()?;
@@ -251,7 +257,12 @@ fn handle_input(
                 && active_forwarder.is_none()
                 && !app.input_buffer.is_empty()
             {
-                submit_prompt(app, session, active_forwarder, next_forwarder_id)?;
+                if handle_tui_command(app, session)? {
+                    return Ok(true);
+                }
+                if !app.input_buffer.is_empty() {
+                    submit_prompt(app, session, active_forwarder, next_forwarder_id)?;
+                }
             }
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -291,6 +302,36 @@ fn handle_input(
     }
 
     Ok(false)
+}
+
+fn handle_tui_command(
+    app: &mut App,
+    session: &sapience_runtime::RuntimeSession<Box<dyn sapience_model::ModelClient>>,
+) -> Result<bool> {
+    match parse_tui_command(&app.input_buffer) {
+        Some(TuiCommand::Clear) => {
+            session.clear()?;
+            app.input_buffer.clear();
+            app.move_input_cursor_home();
+            app.clear_session_view();
+            Ok(false)
+        }
+        Some(TuiCommand::Quit) => {
+            app.input_buffer.clear();
+            app.move_input_cursor_home();
+            app.should_quit = true;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn parse_tui_command(input: &str) -> Option<TuiCommand> {
+    match input.trim() {
+        "/clear" => Some(TuiCommand::Clear),
+        "/quit" => Some(TuiCommand::Quit),
+        _ => None,
+    }
 }
 
 fn cancel_active_turn(app: &mut App, active_forwarder: &mut Option<TurnForwarder>) {
@@ -364,4 +405,18 @@ fn install_panic_hook() {
         let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         original_hook(panic_info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TuiCommand, parse_tui_command};
+
+    #[test]
+    fn parse_tui_command_accepts_clear_and_quit() {
+        assert_eq!(parse_tui_command("/clear"), Some(TuiCommand::Clear));
+        assert_eq!(parse_tui_command("  /clear  "), Some(TuiCommand::Clear));
+        assert_eq!(parse_tui_command("/quit"), Some(TuiCommand::Quit));
+        assert_eq!(parse_tui_command("/clear now"), None);
+        assert_eq!(parse_tui_command("explain /clear"), None);
+    }
 }
