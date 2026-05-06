@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use app::{App, AppState, ChatMessage, MessageRole};
-use crossterm::event::{Event, KeyCode, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -180,6 +182,13 @@ fn handle_input(
     session: &sapience_runtime::RuntimeSession<Box<dyn sapience_model::ModelClient>>,
 ) -> Result<bool> {
     let Event::Key(key) = event else {
+        if let Event::Mouse(mouse) = event {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => app.scroll_chat_up(3),
+                MouseEventKind::ScrollDown => app.scroll_chat_down(3),
+                _ => {}
+            }
+        }
         return Ok(false);
     };
 
@@ -202,7 +211,7 @@ fn handle_input(
         KeyCode::Enter => {
             if matches!(app.state, AppState::Idle) && !app.input_buffer.is_empty() {
                 let prompt = std::mem::take(&mut app.input_buffer);
-                app.input_cursor = 0;
+                app.move_input_cursor_home();
                 app.messages.push(ChatMessage {
                     role: MessageRole::User,
                     content: prompt.clone(),
@@ -220,43 +229,31 @@ fn handle_input(
             }
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.input_buffer.insert(app.input_cursor, c);
-            app.input_cursor += 1;
+            app.insert_input_char(c);
         }
         KeyCode::Backspace => {
-            if app.input_cursor > 0 {
-                app.input_cursor -= 1;
-                app.input_buffer.remove(app.input_cursor);
-            }
+            app.backspace_input_char();
         }
         KeyCode::Delete => {
-            if app.input_cursor < app.input_buffer.len() {
-                app.input_buffer.remove(app.input_cursor);
-            }
+            app.delete_input_char();
         }
         KeyCode::Left => {
-            app.input_cursor = app.input_cursor.saturating_sub(1);
+            app.move_input_cursor_left();
         }
         KeyCode::Right => {
-            if app.input_cursor < app.input_buffer.len() {
-                app.input_cursor += 1;
-            }
+            app.move_input_cursor_right();
         }
         KeyCode::Home => {
-            app.input_cursor = 0;
+            app.move_input_cursor_home();
         }
         KeyCode::End => {
-            app.input_cursor = app.input_buffer.len();
+            app.move_input_cursor_end();
         }
         KeyCode::PageUp => {
-            app.scroll_offset += 10;
-            app.auto_scroll = false;
+            app.scroll_chat_up(10);
         }
         KeyCode::PageDown => {
-            app.scroll_offset = app.scroll_offset.saturating_sub(10);
-            if app.scroll_offset == 0 {
-                app.auto_scroll = true;
-            }
+            app.scroll_chat_down(10);
         }
         _ => {}
     }
@@ -275,15 +272,20 @@ fn resolve_workspace_root(path: Option<PathBuf>) -> Result<PathBuf> {
 fn init_terminal() -> Result<Tui> {
     enable_raw_mode().context("failed to enable raw mode")?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
+        .context("failed to enter alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend).context("failed to create terminal")
 }
 
 fn restore_terminal(terminal: &mut Tui) -> Result<()> {
     disable_raw_mode().context("failed to disable raw mode")?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)
-        .context("failed to leave alternate screen")?;
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )
+    .context("failed to leave alternate screen")?;
     terminal.show_cursor().context("failed to show cursor")?;
     Ok(())
 }
@@ -292,7 +294,7 @@ fn install_panic_hook() {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         original_hook(panic_info);
     }));
 }

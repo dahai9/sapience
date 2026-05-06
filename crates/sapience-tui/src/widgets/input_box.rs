@@ -4,6 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, AppState};
 
@@ -40,7 +41,16 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
     // Show cursor position when not busy.
     if !is_busy {
-        let cursor_x = area.x + 1 + u16::try_from(app.input_cursor).unwrap_or(0);
+        let mut cursor_byte = app.input_cursor.min(app.input_buffer.len());
+        while !app.input_buffer.is_char_boundary(cursor_byte) {
+            cursor_byte -= 1;
+        }
+        let cursor_display_width = UnicodeWidthStr::width(&app.input_buffer[..cursor_byte]);
+        let inner_width = area.width.saturating_sub(2);
+        let cursor_col = u16::try_from(cursor_display_width)
+            .unwrap_or(u16::MAX)
+            .min(inner_width.saturating_sub(1));
+        let cursor_x = area.x.saturating_add(1).saturating_add(cursor_col);
         let cursor_y = area.y + 1;
         if cursor_x < area.x + area.width.saturating_sub(1) {
             frame.set_cursor_position((cursor_x, cursor_y));

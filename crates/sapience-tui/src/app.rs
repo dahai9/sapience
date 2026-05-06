@@ -115,6 +115,100 @@ impl App {
         self.tick_count += 1;
     }
 
+    /// Inserts a character at the current input cursor.
+    pub fn insert_input_char(&mut self, ch: char) {
+        self.clamp_input_cursor_to_char_boundary();
+        self.input_buffer.insert(self.input_cursor, ch);
+        self.input_cursor += ch.len_utf8();
+    }
+
+    /// Deletes the character before the current input cursor.
+    pub fn backspace_input_char(&mut self) {
+        self.clamp_input_cursor_to_char_boundary();
+        if self.input_cursor == 0 {
+            return;
+        }
+        if let Some((start, _)) = self.input_buffer[..self.input_cursor]
+            .char_indices()
+            .next_back()
+        {
+            self.input_buffer.drain(start..self.input_cursor);
+            self.input_cursor = start;
+        }
+    }
+
+    /// Deletes the character at the current input cursor.
+    pub fn delete_input_char(&mut self) {
+        self.clamp_input_cursor_to_char_boundary();
+        if self.input_cursor >= self.input_buffer.len() {
+            return;
+        }
+        let end = self.next_input_char_boundary();
+        self.input_buffer.drain(self.input_cursor..end);
+    }
+
+    /// Moves the input cursor left by one character.
+    pub fn move_input_cursor_left(&mut self) {
+        self.clamp_input_cursor_to_char_boundary();
+        if self.input_cursor == 0 {
+            return;
+        }
+        if let Some((start, _)) = self.input_buffer[..self.input_cursor]
+            .char_indices()
+            .next_back()
+        {
+            self.input_cursor = start;
+        }
+    }
+
+    /// Moves the input cursor right by one character.
+    pub fn move_input_cursor_right(&mut self) {
+        self.clamp_input_cursor_to_char_boundary();
+        if self.input_cursor < self.input_buffer.len() {
+            self.input_cursor = self.next_input_char_boundary();
+        }
+    }
+
+    /// Moves the input cursor to the beginning of the buffer.
+    pub const fn move_input_cursor_home(&mut self) {
+        self.input_cursor = 0;
+    }
+
+    /// Moves the input cursor to the end of the buffer.
+    pub const fn move_input_cursor_end(&mut self) {
+        self.input_cursor = self.input_buffer.len();
+    }
+
+    /// Scrolls the chat view up by a number of rendered lines.
+    pub const fn scroll_chat_up(&mut self, lines: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_add(lines);
+        self.auto_scroll = false;
+    }
+
+    /// Scrolls the chat view down by a number of rendered lines.
+    pub const fn scroll_chat_down(&mut self, lines: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+        if self.scroll_offset == 0 {
+            self.auto_scroll = true;
+        }
+    }
+
+    fn clamp_input_cursor_to_char_boundary(&mut self) {
+        self.input_cursor = self.input_cursor.min(self.input_buffer.len());
+        while !self.input_buffer.is_char_boundary(self.input_cursor) {
+            self.input_cursor -= 1;
+        }
+    }
+
+    fn next_input_char_boundary(&self) -> usize {
+        self.input_buffer[self.input_cursor..]
+            .char_indices()
+            .nth(1)
+            .map_or(self.input_buffer.len(), |(offset, _)| {
+                self.input_cursor + offset
+            })
+    }
+
     /// Handles a runtime `TurnEvent`.
     pub fn handle_turn_event(&mut self, event: TurnEvent) {
         match event {
@@ -251,5 +345,57 @@ mod tests {
         ));
         assert!(app.messages[0].tool_input.is_some());
         assert!(app.messages[0].tool_result.is_some());
+    }
+
+    #[test]
+    fn unicode_input_editing_keeps_cursor_on_char_boundaries() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+
+        app.insert_input_char('你');
+        app.insert_input_char('好');
+        app.move_input_cursor_left();
+        app.insert_input_char('，');
+        app.backspace_input_char();
+        app.move_input_cursor_right();
+        app.backspace_input_char();
+
+        assert_eq!(app.input_buffer, "你");
+        assert!(app.input_buffer.is_char_boundary(app.input_cursor));
+        assert_eq!(app.input_cursor, "你".len());
+    }
+
+    #[test]
+    fn delete_input_char_removes_full_unicode_scalar() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+
+        app.insert_input_char('a');
+        app.insert_input_char('你');
+        app.insert_input_char('b');
+        app.move_input_cursor_left();
+        app.move_input_cursor_left();
+        app.delete_input_char();
+
+        assert_eq!(app.input_buffer, "ab");
+        assert_eq!(app.input_cursor, 1);
+    }
+
+    #[test]
+    fn chat_scroll_helpers_toggle_auto_scroll() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+
+        app.scroll_chat_up(10);
+        assert_eq!(app.scroll_offset, 10);
+        assert!(!app.auto_scroll);
+
+        app.scroll_chat_down(4);
+        assert_eq!(app.scroll_offset, 6);
+        assert!(!app.auto_scroll);
+
+        app.scroll_chat_down(10);
+        assert_eq!(app.scroll_offset, 0);
+        assert!(app.auto_scroll);
     }
 }
