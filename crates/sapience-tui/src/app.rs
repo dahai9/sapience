@@ -193,6 +193,21 @@ impl App {
         self.input_cursor = self.input_buffer.len();
     }
 
+    /// Deletes input before the cursor.
+    pub fn clear_input_before_cursor(&mut self) {
+        self.stop_browsing_input_history();
+        self.clamp_input_cursor_to_char_boundary();
+        self.input_buffer.drain(..self.input_cursor);
+        self.input_cursor = 0;
+    }
+
+    /// Deletes input after the cursor.
+    pub fn clear_input_after_cursor(&mut self) {
+        self.stop_browsing_input_history();
+        self.clamp_input_cursor_to_char_boundary();
+        self.input_buffer.drain(self.input_cursor..);
+    }
+
     /// Scrolls the chat view up by a number of rendered lines.
     pub const fn scroll_chat_up(&mut self, lines: usize) {
         self.scroll_offset = self.scroll_offset.saturating_add(lines);
@@ -522,5 +537,27 @@ mod tests {
 
         assert!(app.input_history_index.is_none());
         assert_eq!(app.input_buffer, "previous!");
+    }
+
+    #[test]
+    fn readline_clear_helpers_preserve_unicode_boundaries() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+
+        app.insert_input_char('你');
+        app.insert_input_char('好');
+        app.insert_input_char('a');
+        app.move_input_cursor_left();
+        app.clear_input_before_cursor();
+
+        assert_eq!(app.input_buffer, "a");
+        assert_eq!(app.input_cursor, 0);
+
+        app.insert_input_char('中');
+        app.insert_input_char('文');
+        app.clear_input_after_cursor();
+
+        assert_eq!(app.input_buffer, "中文");
+        assert!(app.input_buffer.is_char_boundary(app.input_cursor));
     }
 }

@@ -208,6 +208,18 @@ fn handle_input(
                 return Ok(true);
             }
         }
+        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.move_input_cursor_home();
+        }
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.move_input_cursor_end();
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.clear_input_before_cursor();
+        }
+        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.clear_input_after_cursor();
+        }
         KeyCode::Enter => {
             if matches!(app.state, AppState::Idle) && !app.input_buffer.is_empty() {
                 let prompt = std::mem::take(&mut app.input_buffer);
