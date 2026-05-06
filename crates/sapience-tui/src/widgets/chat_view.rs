@@ -255,6 +255,17 @@ fn render_exec_command_message(msg: &ChatMessage) -> Vec<Line<'static>> {
                 Style::default().fg(Color::Red),
             ));
         }
+        if let Some(elapsed) = result
+            .metadata
+            .get("elapsed_ms")
+            .and_then(serde_json::Value::as_u64)
+            .map(format_elapsed_ms)
+        {
+            header.push_span(Span::styled(
+                format!(" after {elapsed}"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
         if let Some(workdir) = result
             .metadata
             .get("workdir")
@@ -273,6 +284,18 @@ fn render_exec_command_message(msg: &ChatMessage) -> Vec<Line<'static>> {
         lines.extend(render_command_output(&result.output_text));
     }
     lines
+}
+
+fn format_elapsed_ms(elapsed_ms: u64) -> String {
+    if elapsed_ms < 1_000 {
+        return format!("{elapsed_ms}ms");
+    }
+
+    if elapsed_ms < 10_000 {
+        format!("{}.{}s", elapsed_ms / 1_000, (elapsed_ms % 1_000) / 100)
+    } else {
+        format!("{}s", elapsed_ms / 1_000)
+    }
 }
 
 fn extract_command(input: &serde_json::Value) -> Option<String> {
@@ -362,7 +385,7 @@ mod tests {
 
     use sapience_protocol::{ToolCallId, ToolCallResult};
 
-    use super::{OutputPreviewLine, render_message, select_output_lines};
+    use super::{OutputPreviewLine, format_elapsed_ms, render_message, select_output_lines};
     use crate::app::{ChatMessage, MessageRole};
 
     fn line_text(line: &ratatui::text::Line<'static>) -> String {
@@ -437,6 +460,34 @@ mod tests {
             line_text(&rendered[0]),
             "\u{2022} Failed cargo test (exit 101) in crates/sapience-tui"
         );
+    }
+
+    #[test]
+    fn exec_command_result_renders_elapsed_duration() {
+        let rendered = render_message(&exec_message(
+            serde_json::json!({ "cmd": "cargo test" }),
+            Some(ToolCallResult {
+                tool_call_id: ToolCallId("call-1".to_owned()),
+                tool_name: "exec_command".to_owned(),
+                success: true,
+                output_text: "ok\n".to_owned(),
+                metadata: serde_json::json!({
+                    "elapsed_ms": 1_234,
+                }),
+            }),
+        ));
+
+        assert_eq!(
+            line_text(&rendered[0]),
+            "\u{2022} Ran cargo test after 1.2s"
+        );
+    }
+
+    #[test]
+    fn elapsed_duration_formats_short_and_long_values() {
+        assert_eq!(format_elapsed_ms(42), "42ms");
+        assert_eq!(format_elapsed_ms(1_234), "1.2s");
+        assert_eq!(format_elapsed_ms(12_345), "12s");
     }
 
     #[test]

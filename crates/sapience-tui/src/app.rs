@@ -1,6 +1,6 @@
 //! Application state for the TUI.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sapience_protocol::{ToolCallResult, TurnEvent};
 use tokio::sync::mpsc;
@@ -378,30 +378,7 @@ impl App {
                 });
             }
             TurnEvent::ToolCallStarted { .. } | TurnEvent::PromptBuilt { .. } => {}
-            TurnEvent::ToolCallFinished { result, .. } => {
-                self.active_tool_calls
-                    .retain(|tc| tc.call_id != result.tool_call_id.0);
-                self.active_tool_name = None;
-                if let Some(message) =
-                    self.messages.iter_mut().rev().find(|message| {
-                        message.tool_call_id.as_deref() == Some(&result.tool_call_id.0)
-                    })
-                {
-                    message.tool_result = Some(result);
-                } else {
-                    self.messages.push(ChatMessage {
-                        role: MessageRole::ToolResult {
-                            name: result.tool_name.clone(),
-                            success: result.success,
-                        },
-                        content: result.output_text.clone(),
-                        timestamp: Instant::now(),
-                        tool_call_id: Some(result.tool_call_id.0.clone()),
-                        tool_input: None,
-                        tool_result: Some(result),
-                    });
-                }
-            }
+            TurnEvent::ToolCallFinished { result, .. } => self.handle_tool_call_finished(result),
             TurnEvent::TurnCompleted { .. } => {
                 if !self.current_streaming_text.is_empty() {
                     self.messages.push(ChatMessage {
@@ -432,6 +409,52 @@ impl App {
             }
         }
     }
+
+    fn handle_tool_call_finished(&mut self, mut result: ToolCallResult) {
+        let elapsed = self
+            .active_tool_calls
+            .iter()
+            .find(|tc| tc.call_id == result.tool_call_id.0)
+            .map(|tc| tc.started_at.elapsed());
+        if let Some(elapsed) = elapsed {
+            attach_tool_elapsed_metadata(&mut result, elapsed);
+        }
+        self.active_tool_calls
+            .retain(|tc| tc.call_id != result.tool_call_id.0);
+        self.active_tool_name = None;
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.tool_call_id.as_deref() == Some(&result.tool_call_id.0))
+        {
+            message.tool_result = Some(result);
+        } else {
+            self.messages.push(ChatMessage {
+                role: MessageRole::ToolResult {
+                    name: result.tool_name.clone(),
+                    success: result.success,
+                },
+                content: result.output_text.clone(),
+                timestamp: Instant::now(),
+                tool_call_id: Some(result.tool_call_id.0.clone()),
+                tool_input: None,
+                tool_result: Some(result),
+            });
+        }
+    }
+}
+
+fn attach_tool_elapsed_metadata(result: &mut ToolCallResult, elapsed: Duration) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    if let Some(metadata) = result.metadata.as_object_mut() {
+        metadata.insert(
+            "elapsed_ms".to_owned(),
+            serde_json::Value::Number(elapsed_ms.into()),
+        );
+    } else {
+        result.metadata = serde_json::json!({ "elapsed_ms": elapsed_ms });
+    }
 }
 
 #[cfg(test)]
@@ -454,6 +477,9 @@ mod tests {
                 input: serde_json::json!({ "cmd": "cargo test" }),
             },
         });
+        app.active_tool_calls[0].started_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(1_234))
+            .expect("test elapsed duration should be valid");
         app.handle_turn_event(TurnEvent::ToolCallFinished {
             turn_id: TurnId("turn-1".to_owned()),
             result: ToolCallResult {
@@ -471,7 +497,15 @@ mod tests {
             MessageRole::ToolCall { ref name } if name == "exec_command"
         ));
         assert!(app.messages[0].tool_input.is_some());
-        assert!(app.messages[0].tool_result.is_some());
+        let result = app.messages[0]
+            .tool_result
+            .as_ref()
+            .expect("tool result should be attached to the call message");
+        assert!(
+            result.metadata["elapsed_ms"]
+                .as_u64()
+                .is_some_and(|ms| ms >= 1_000)
+        );
     }
 
     #[test]
