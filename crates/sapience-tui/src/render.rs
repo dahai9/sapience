@@ -9,13 +9,14 @@ use crate::widgets;
 /// Draws the full TUI frame.
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
+    let input_height = widgets::input_box::desired_height(app);
 
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // status bar
-            Constraint::Min(10),   // chat view
-            Constraint::Length(3), // input box
+            Constraint::Length(1),            // status bar
+            Constraint::Min(10),              // chat view
+            Constraint::Length(input_height), // input box
         ])
         .split(area);
 

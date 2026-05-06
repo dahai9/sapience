@@ -252,6 +252,9 @@ fn handle_input(
         KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.clear_input_after_cursor();
         }
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+            app.insert_input_newline();
+        }
         KeyCode::Enter => {
             if matches!(app.state, AppState::Idle)
                 && active_forwarder.is_none()

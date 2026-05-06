@@ -137,6 +137,11 @@ impl App {
         self.input_cursor += ch.len_utf8();
     }
 
+    /// Inserts a newline at the current input cursor.
+    pub fn insert_input_newline(&mut self) {
+        self.insert_input_char('\n');
+    }
+
     /// Deletes the character before the current input cursor.
     pub fn backspace_input_char(&mut self) {
         self.stop_browsing_input_history();
@@ -485,6 +490,20 @@ mod tests {
         assert_eq!(app.input_buffer, "你");
         assert!(app.input_buffer.is_char_boundary(app.input_cursor));
         assert_eq!(app.input_cursor, "你".len());
+    }
+
+    #[test]
+    fn input_newline_inserts_multiline_prompt_at_cursor() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+
+        app.insert_input_char('a');
+        app.insert_input_char('b');
+        app.move_input_cursor_left();
+        app.insert_input_newline();
+
+        assert_eq!(app.input_buffer, "a\nb");
+        assert_eq!(app.input_cursor, "a\n".len());
     }
 
     #[test]
