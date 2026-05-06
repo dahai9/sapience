@@ -207,6 +207,9 @@ fn handle_input(
                     role: MessageRole::User,
                     content: prompt.clone(),
                     timestamp: std::time::Instant::now(),
+                    tool_call_id: None,
+                    tool_input: None,
+                    tool_result: None,
                 });
                 app.scroll_offset = 0;
                 app.auto_scroll = true;

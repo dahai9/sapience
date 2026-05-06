@@ -8,6 +8,9 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::app::{App, AppState, ChatMessage, MessageRole};
 
+const COMMAND_OUTPUT_MAX_LINES: usize = 6;
+const COMMAND_OUTPUT_MAX_CHARS: usize = 160;
+
 /// Renders the main chat conversation area.
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
@@ -131,18 +134,7 @@ fn render_message(msg: &ChatMessage) -> Vec<Line<'static>> {
             lines.extend(md_lines);
             lines.push(Line::from(""));
         }
-        MessageRole::ToolCall { name } => {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("[tool: {name}] "),
-                    Style::default().fg(Color::Yellow),
-                ),
-                Span::styled(
-                    truncate_str(&msg.content, 120),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ]));
-        }
+        MessageRole::ToolCall { name } => lines.extend(render_tool_call_message(name, msg)),
         MessageRole::ToolResult { name, success } => {
             let status_color = if *success { Color::Green } else { Color::Red };
             let status = if *success { "success" } else { "failed" };
@@ -162,10 +154,295 @@ fn render_message(msg: &ChatMessage) -> Vec<Line<'static>> {
     lines
 }
 
+fn render_tool_call_message(name: &str, msg: &ChatMessage) -> Vec<Line<'static>> {
+    if name == "exec_command" {
+        return render_exec_command_message(msg);
+    }
+
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!("[tool: {name}] "),
+            Style::default().fg(Color::Yellow),
+        ),
+        Span::styled(
+            truncate_str(&msg.content, 120),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ])];
+
+    if let Some(result) = &msg.tool_result {
+        let status_color = if result.success {
+            Color::Green
+        } else {
+            Color::Red
+        };
+        let status = if result.success { "success" } else { "failed" };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("[{name}: {status}] "),
+                Style::default().fg(status_color),
+            ),
+            Span::styled(
+                truncate_str(&result.output_text, 200),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+    }
+
+    lines
+}
+
+fn render_exec_command_message(msg: &ChatMessage) -> Vec<Line<'static>> {
+    let command = msg
+        .tool_input
+        .as_ref()
+        .and_then(extract_command)
+        .unwrap_or_else(|| "<missing command>".to_owned());
+    let result = msg.tool_result.as_ref();
+    let success = result.map(|result| result.success);
+    let bullet_style = match success {
+        Some(true) => Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD),
+        Some(false) => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        None => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    };
+    let verb = match success {
+        Some(true) => "Ran",
+        Some(false) => "Failed",
+        None => "Running",
+    };
+
+    let mut header = Line::from(vec![
+        Span::styled("\u{2022}", bullet_style),
+        Span::from(" "),
+        Span::styled(verb, Style::default().add_modifier(Modifier::BOLD)),
+        Span::from(" "),
+        Span::styled(command, Style::default().fg(Color::Cyan)),
+    ]);
+
+    if let Some(result) = result {
+        if let Some(exit_code) = result
+            .metadata
+            .get("exit_code")
+            .and_then(serde_json::Value::as_i64)
+            && exit_code != 0
+        {
+            header.push_span(Span::styled(
+                format!(" (exit {exit_code})"),
+                Style::default().fg(Color::Red),
+            ));
+        }
+        if result
+            .metadata
+            .get("timed_out")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            header.push_span(Span::styled(
+                " (timed out)",
+                Style::default().fg(Color::Red),
+            ));
+        }
+        if let Some(workdir) = result
+            .metadata
+            .get("workdir")
+            .and_then(serde_json::Value::as_str)
+            .filter(|workdir| *workdir != ".")
+        {
+            header.push_span(Span::styled(
+                format!(" in {workdir}"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+
+    let mut lines = vec![header];
+    if let Some(result) = result {
+        lines.extend(render_command_output(&result.output_text));
+    }
+    lines
+}
+
+fn extract_command(input: &serde_json::Value) -> Option<String> {
+    input
+        .get("cmd")
+        .or_else(|| input.get("command"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .map(str::to_owned)
+}
+
+fn render_command_output(output: &str) -> Vec<Line<'static>> {
+    if output.trim().is_empty() {
+        return vec![Line::from(vec![
+            Span::styled("  \u{2514} ", Style::default().fg(Color::DarkGray)),
+            Span::styled("(no output)", Style::default().fg(Color::DarkGray)),
+        ])];
+    }
+
+    let raw_lines = output.lines().collect::<Vec<_>>();
+    let selected = select_output_lines(&raw_lines, COMMAND_OUTPUT_MAX_LINES);
+    let mut lines = Vec::new();
+    for (index, item) in selected.iter().enumerate() {
+        let prefix = if index == 0 { "  \u{2514} " } else { "    " };
+        match item {
+            OutputPreviewLine::Text(text) => lines.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    truncate_str(text, COMMAND_OUTPUT_MAX_CHARS),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])),
+            OutputPreviewLine::Omitted(count) => lines.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("\u{2026} +{count} lines"),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])),
+        }
+    }
+    lines
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum OutputPreviewLine<'a> {
+    Text(&'a str),
+    Omitted(usize),
+}
+
+fn select_output_lines<'a>(lines: &[&'a str], max_lines: usize) -> Vec<OutputPreviewLine<'a>> {
+    if lines.len() <= max_lines {
+        return lines
+            .iter()
+            .map(|line| OutputPreviewLine::Text(line))
+            .collect();
+    }
+
+    let head = max_lines / 2;
+    let tail = max_lines.saturating_sub(head + 1);
+    let omitted = lines.len().saturating_sub(head + tail);
+    let mut selected = lines[..head]
+        .iter()
+        .map(|line| OutputPreviewLine::Text(line))
+        .collect::<Vec<_>>();
+    selected.push(OutputPreviewLine::Omitted(omitted));
+    selected.extend(
+        lines[lines.len().saturating_sub(tail)..]
+            .iter()
+            .map(|line| OutputPreviewLine::Text(line)),
+    );
+    selected
+}
+
 fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
+    if s.chars().count() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len])
+        format!("{}...", s.chars().take(max_len).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use sapience_protocol::{ToolCallId, ToolCallResult};
+
+    use super::{OutputPreviewLine, render_message, select_output_lines};
+    use crate::app::{ChatMessage, MessageRole};
+
+    fn line_text(line: &ratatui::text::Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    }
+
+    fn exec_message(input: serde_json::Value, result: Option<ToolCallResult>) -> ChatMessage {
+        ChatMessage {
+            role: MessageRole::ToolCall {
+                name: "exec_command".to_owned(),
+            },
+            content: serde_json::to_string_pretty(&input).expect("input should serialize"),
+            timestamp: Instant::now(),
+            tool_call_id: Some("call-1".to_owned()),
+            tool_input: Some(input),
+            tool_result: result,
+        }
+    }
+
+    #[test]
+    fn exec_command_call_renders_running_command_header() {
+        let rendered = render_message(&exec_message(
+            serde_json::json!({ "cmd": "cargo test" }),
+            None,
+        ));
+
+        assert_eq!(line_text(&rendered[0]), "\u{2022} Running cargo test");
+    }
+
+    #[test]
+    fn exec_command_result_renders_command_status_and_output() {
+        let rendered = render_message(&exec_message(
+            serde_json::json!({ "cmd": "cargo test" }),
+            Some(ToolCallResult {
+                tool_call_id: ToolCallId("call-1".to_owned()),
+                tool_name: "exec_command".to_owned(),
+                success: true,
+                output_text: "running 1 test\nok\n".to_owned(),
+                metadata: serde_json::json!({
+                    "exit_code": 0,
+                    "workdir": ".",
+                }),
+            }),
+        ));
+        let rendered = rendered.iter().map(line_text).collect::<Vec<_>>();
+
+        assert_eq!(rendered[0], "\u{2022} Ran cargo test");
+        assert_eq!(rendered[1], "  \u{2514} running 1 test");
+        assert_eq!(rendered[2], "    ok");
+    }
+
+    #[test]
+    fn exec_command_failure_renders_exit_code() {
+        let rendered = render_message(&exec_message(
+            serde_json::json!({ "cmd": "cargo test" }),
+            Some(ToolCallResult {
+                tool_call_id: ToolCallId("call-1".to_owned()),
+                tool_name: "exec_command".to_owned(),
+                success: false,
+                output_text: "error\n".to_owned(),
+                metadata: serde_json::json!({
+                    "exit_code": 101,
+                    "workdir": "crates/sapience-tui",
+                }),
+            }),
+        ));
+
+        assert_eq!(
+            line_text(&rendered[0]),
+            "\u{2022} Failed cargo test (exit 101) in crates/sapience-tui"
+        );
+    }
+
+    #[test]
+    fn output_preview_keeps_head_and_tail() {
+        let raw = ["1", "2", "3", "4", "5", "6", "7"];
+
+        assert_eq!(
+            select_output_lines(&raw, 5),
+            vec![
+                OutputPreviewLine::Text("1"),
+                OutputPreviewLine::Text("2"),
+                OutputPreviewLine::Omitted(3),
+                OutputPreviewLine::Text("6"),
+                OutputPreviewLine::Text("7"),
+            ]
+        );
     }
 }

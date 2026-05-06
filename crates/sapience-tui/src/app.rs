@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use sapience_protocol::TurnEvent;
+use sapience_protocol::{ToolCallResult, TurnEvent};
 use tokio::sync::mpsc;
 
 use crate::event::TuiEvent;
@@ -26,6 +26,12 @@ pub struct ChatMessage {
     pub content: String,
     /// When the message was created.
     pub timestamp: Instant,
+    /// Tool call id for tool messages.
+    pub tool_call_id: Option<String>,
+    /// Structured tool input for tool messages.
+    pub tool_input: Option<serde_json::Value>,
+    /// Structured tool result for tool messages.
+    pub tool_result: Option<ToolCallResult>,
 }
 
 /// Role of a chat message.
@@ -129,6 +135,9 @@ impl App {
                         role: MessageRole::Assistant,
                         content: std::mem::take(&mut self.current_streaming_text),
                         timestamp: Instant::now(),
+                        tool_call_id: None,
+                        tool_input: None,
+                        tool_result: None,
                     });
                 }
                 self.active_tool_calls.push(ToolCallEntry {
@@ -139,10 +148,13 @@ impl App {
                 self.active_tool_name = Some(call.tool_name.clone());
                 self.messages.push(ChatMessage {
                     role: MessageRole::ToolCall {
-                        name: call.tool_name,
+                        name: call.tool_name.clone(),
                     },
                     content: serde_json::to_string_pretty(&call.input).unwrap_or_default(),
                     timestamp: Instant::now(),
+                    tool_call_id: Some(call.id.0),
+                    tool_input: Some(call.input),
+                    tool_result: None,
                 });
             }
             TurnEvent::ToolCallStarted { .. } | TurnEvent::PromptBuilt { .. } => {}
@@ -150,14 +162,25 @@ impl App {
                 self.active_tool_calls
                     .retain(|tc| tc.call_id != result.tool_call_id.0);
                 self.active_tool_name = None;
-                self.messages.push(ChatMessage {
-                    role: MessageRole::ToolResult {
-                        name: result.tool_name,
-                        success: result.success,
-                    },
-                    content: result.output_text,
-                    timestamp: Instant::now(),
-                });
+                if let Some(message) =
+                    self.messages.iter_mut().rev().find(|message| {
+                        message.tool_call_id.as_deref() == Some(&result.tool_call_id.0)
+                    })
+                {
+                    message.tool_result = Some(result);
+                } else {
+                    self.messages.push(ChatMessage {
+                        role: MessageRole::ToolResult {
+                            name: result.tool_name.clone(),
+                            success: result.success,
+                        },
+                        content: result.output_text.clone(),
+                        timestamp: Instant::now(),
+                        tool_call_id: Some(result.tool_call_id.0.clone()),
+                        tool_input: None,
+                        tool_result: Some(result),
+                    });
+                }
             }
             TurnEvent::TurnCompleted { .. } => {
                 if !self.current_streaming_text.is_empty() {
@@ -165,6 +188,9 @@ impl App {
                         role: MessageRole::Assistant,
                         content: std::mem::take(&mut self.current_streaming_text),
                         timestamp: Instant::now(),
+                        tool_call_id: None,
+                        tool_input: None,
+                        tool_result: None,
                     });
                 }
                 self.state = AppState::Idle;
@@ -175,11 +201,55 @@ impl App {
                         role: MessageRole::Assistant,
                         content: std::mem::take(&mut self.current_streaming_text),
                         timestamp: Instant::now(),
+                        tool_call_id: None,
+                        tool_input: None,
+                        tool_result: None,
                     });
                 }
                 self.error_message = Some(message);
                 self.state = AppState::Idle;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sapience_protocol::{ToolCall, ToolCallId, ToolCallResult, TurnEvent, TurnId};
+    use tokio::sync::mpsc;
+
+    use super::{App, MessageRole};
+
+    #[test]
+    fn tool_result_updates_existing_tool_call_message() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+
+        app.handle_turn_event(TurnEvent::ToolCallRequested {
+            turn_id: TurnId("turn-1".to_owned()),
+            call: ToolCall {
+                id: ToolCallId("call-1".to_owned()),
+                tool_name: "exec_command".to_owned(),
+                input: serde_json::json!({ "cmd": "cargo test" }),
+            },
+        });
+        app.handle_turn_event(TurnEvent::ToolCallFinished {
+            turn_id: TurnId("turn-1".to_owned()),
+            result: ToolCallResult {
+                tool_call_id: ToolCallId("call-1".to_owned()),
+                tool_name: "exec_command".to_owned(),
+                success: true,
+                output_text: "ok\n".to_owned(),
+                metadata: serde_json::json!({ "exit_code": 0 }),
+            },
+        });
+
+        assert_eq!(app.messages.len(), 1);
+        assert!(matches!(
+            app.messages[0].role,
+            MessageRole::ToolCall { ref name } if name == "exec_command"
+        ));
+        assert!(app.messages[0].tool_input.is_some());
+        assert!(app.messages[0].tool_result.is_some());
     }
 }
