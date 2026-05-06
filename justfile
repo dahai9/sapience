@@ -24,4 +24,7 @@ deny:
 run *args:
     cargo run -p sapience-cli -- {{args}}
 
+swe-smoke:
+    scripts/swe-smoke.sh
+
 ci: fmt-check check clippy test deny

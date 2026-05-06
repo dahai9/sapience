@@ -3,6 +3,10 @@ all-features = true
 
 [advisories]
 yanked = "warn"
+ignore = [
+    # Transitive through ratatui 0.29; no fixed release is available.
+    "RUSTSEC-2024-0436",
+]
 
 [bans]
 multiple-versions = "warn"
@@ -16,5 +20,6 @@ allow = [
     "ISC",
     "MIT",
     "Unicode-3.0",
+    "Zlib",
 ]
 confidence-threshold = 0.8

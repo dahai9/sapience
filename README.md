@@ -77,6 +77,9 @@ crates/
   sapience-protocol/
   sapience-runtime/
   sapience-tools/
+  sapience-tui/
+scripts/
+  swe-smoke.sh
 ```
 
 ### Crate responsibilities
@@ -86,6 +89,7 @@ crates/
 - `sapience-tools`: tool traits and registry
 - `sapience-runtime`: session and turn orchestration
 - `sapience-cli`: local command-line host
+- `sapience-tui`: terminal UI host for interactive local sessions
 
 ## Design notes
 
@@ -171,6 +175,18 @@ batch runs.
 or untracked changes, which helps keep predictions from mixing multiple attempts.
 
 If omitted, `tools.toolset` defaults to `"swe"`.
+
+To run a small end-to-end SWE smoke test against the configured model provider:
+
+```bash
+just swe-smoke
+```
+
+The smoke creates a temporary Rust fixture, confirms the initial `cargo test`
+failure, runs `sapience-cli` with the default `"swe"` toolset, writes JSONL events
+and a SWE-bench-style prediction file, then verifies the fixture tests pass. It
+requires a working `~/.minicodex/config.toml` model configuration and network
+access to the configured provider.
 
 `runtime.base_instruction` points to the Markdown file used as the base system prompt.
 If omitted, the CLI defaults to `crates/sapience-runtime/prompt/prompt5.5.md`.
