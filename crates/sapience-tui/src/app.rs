@@ -222,6 +222,26 @@ impl App {
         }
     }
 
+    /// Marks the current turn interrupted and returns to idle.
+    pub fn interrupt_turn(&mut self) {
+        if !self.current_streaming_text.is_empty() {
+            self.messages.push(ChatMessage {
+                role: MessageRole::Assistant,
+                content: std::mem::take(&mut self.current_streaming_text),
+                timestamp: Instant::now(),
+                tool_call_id: None,
+                tool_input: None,
+                tool_result: None,
+            });
+        }
+        self.active_tool_calls.clear();
+        self.active_tool_name = None;
+        self.state = AppState::Idle;
+        self.error_message = Some("Turn interrupted".to_owned());
+        self.scroll_offset = 0;
+        self.auto_scroll = true;
+    }
+
     /// Records a submitted prompt for later keyboard recall.
     pub fn record_input_history(&mut self, prompt: &str) {
         if prompt.trim().is_empty() {
@@ -396,7 +416,7 @@ mod tests {
     use sapience_protocol::{ToolCall, ToolCallId, ToolCallResult, TurnEvent, TurnId};
     use tokio::sync::mpsc;
 
-    use super::{App, MessageRole};
+    use super::{App, AppState, MessageRole};
 
     #[test]
     fn tool_result_updates_existing_tool_call_message() {
@@ -559,5 +579,31 @@ mod tests {
 
         assert_eq!(app.input_buffer, "中文");
         assert!(app.input_buffer.is_char_boundary(app.input_cursor));
+    }
+
+    #[test]
+    fn interrupt_turn_flushes_partial_text_and_returns_to_idle() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+        app.state = AppState::Busy;
+        app.active_tool_name = Some("exec_command".to_owned());
+        app.active_tool_calls.push(super::ToolCallEntry {
+            name: "exec_command".to_owned(),
+            call_id: "call-1".to_owned(),
+            started_at: std::time::Instant::now(),
+        });
+        app.current_streaming_text = "partial".to_owned();
+
+        app.interrupt_turn();
+
+        assert!(matches!(app.state, AppState::Idle));
+        assert_eq!(app.active_tool_calls.len(), 0);
+        assert!(app.active_tool_name.is_none());
+        assert_eq!(app.current_streaming_text, "");
+        assert_eq!(app.messages.len(), 1);
+        assert!(matches!(app.messages[0].role, MessageRole::Assistant));
+        assert_eq!(app.messages[0].content, "partial");
+        assert_eq!(app.error_message.as_deref(), Some("Turn interrupted"));
+        assert!(app.auto_scroll);
     }
 }

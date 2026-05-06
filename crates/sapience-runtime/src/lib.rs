@@ -156,6 +156,12 @@ impl RunningTurn {
         self.abort_handle.abort();
     }
 
+    /// Returns a handle that can abort the in-flight turn.
+    #[must_use]
+    pub fn abort_handle(&self) -> AbortHandle {
+        self.abort_handle.clone()
+    }
+
     /// Consumes the handle and returns only the event stream.
     #[must_use]
     pub fn into_events(self) -> ReceiverStream<TurnEvent> {

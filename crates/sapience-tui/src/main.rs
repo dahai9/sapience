@@ -26,7 +26,7 @@ use sapience_protocol::{SessionId, UserInput};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
-use crate::event::{TuiEvent, spawn_turn_forwarder};
+use crate::event::{TuiEvent, TurnForwarder, spawn_turn_forwarder};
 
 type Tui = Terminal<CrosstermBackend<Stdout>>;
 
@@ -143,25 +143,47 @@ fn run_tui(terminal: &mut Tui, args: Args) -> Result<()> {
     });
 
     let mut app = App::new(app_tx);
+    let mut active_forwarder: Option<TurnForwarder> = None;
+    let mut next_forwarder_id = 1u64;
 
     loop {
         // Drain all available events.
         while let Ok(tui_event) = event_rx.try_recv() {
             match tui_event {
                 TuiEvent::Input(ev) => {
-                    if handle_input(&mut app, &ev, &session)? {
+                    if handle_input(
+                        &mut app,
+                        &ev,
+                        &session,
+                        &mut active_forwarder,
+                        &mut next_forwarder_id,
+                    )? {
                         return Ok(());
                     }
                 }
-                TuiEvent::TurnEvent(turn_event) => {
-                    app.handle_turn_event(turn_event);
+                TuiEvent::TurnEvent {
+                    forwarder_id,
+                    event,
+                } => {
+                    if active_forwarder
+                        .as_ref()
+                        .is_some_and(|forwarder| forwarder.id() == forwarder_id)
+                    {
+                        app.handle_turn_event(event);
+                    }
                 }
                 TuiEvent::Tick => {
                     app.tick();
                 }
-                TuiEvent::TurnStreamClosed => {
-                    if matches!(app.state, AppState::Busy) {
-                        app.state = AppState::Idle;
+                TuiEvent::TurnStreamClosed { forwarder_id } => {
+                    if active_forwarder
+                        .as_ref()
+                        .is_some_and(|forwarder| forwarder.id() == forwarder_id)
+                    {
+                        active_forwarder = None;
+                        if matches!(app.state, AppState::Busy) {
+                            app.state = AppState::Idle;
+                        }
                     }
                 }
             }
@@ -180,6 +202,8 @@ fn handle_input(
     app: &mut App,
     event: &Event,
     session: &sapience_runtime::RuntimeSession<Box<dyn sapience_model::ModelClient>>,
+    active_forwarder: &mut Option<TurnForwarder>,
+    next_forwarder_id: &mut u64,
 ) -> Result<bool> {
     let Event::Key(key) = event else {
         if let Event::Mouse(mouse) = event {
@@ -201,12 +225,14 @@ fn handle_input(
         }
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             if matches!(app.state, AppState::Busy) {
-                // TODO: abort running turn
-                app.state = AppState::Idle;
+                cancel_active_turn(app, active_forwarder);
             } else if app.input_buffer.is_empty() {
                 app.should_quit = true;
                 return Ok(true);
             }
+        }
+        KeyCode::Esc if matches!(app.state, AppState::Busy) => {
+            cancel_active_turn(app, active_forwarder);
         }
         KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.move_input_cursor_home();
@@ -221,24 +247,11 @@ fn handle_input(
             app.clear_input_after_cursor();
         }
         KeyCode::Enter => {
-            if matches!(app.state, AppState::Idle) && !app.input_buffer.is_empty() {
-                let prompt = std::mem::take(&mut app.input_buffer);
-                app.record_input_history(&prompt);
-                app.move_input_cursor_home();
-                app.messages.push(ChatMessage {
-                    role: MessageRole::User,
-                    content: prompt.clone(),
-                    timestamp: std::time::Instant::now(),
-                    tool_call_id: None,
-                    tool_input: None,
-                    tool_result: None,
-                });
-                app.scroll_offset = 0;
-                app.auto_scroll = true;
-
-                let turn = session.run_turn_controlled(UserInput { prompt })?;
-                let tx = app.event_tx.clone();
-                spawn_turn_forwarder(turn, tx);
+            if matches!(app.state, AppState::Idle)
+                && active_forwarder.is_none()
+                && !app.input_buffer.is_empty()
+            {
+                submit_prompt(app, session, active_forwarder, next_forwarder_id)?;
             }
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -278,6 +291,41 @@ fn handle_input(
     }
 
     Ok(false)
+}
+
+fn cancel_active_turn(app: &mut App, active_forwarder: &mut Option<TurnForwarder>) {
+    if let Some(forwarder) = active_forwarder.take() {
+        forwarder.abort();
+    }
+    app.interrupt_turn();
+}
+
+fn submit_prompt(
+    app: &mut App,
+    session: &sapience_runtime::RuntimeSession<Box<dyn sapience_model::ModelClient>>,
+    active_forwarder: &mut Option<TurnForwarder>,
+    next_forwarder_id: &mut u64,
+) -> Result<()> {
+    let prompt = std::mem::take(&mut app.input_buffer);
+    app.record_input_history(&prompt);
+    app.move_input_cursor_home();
+    app.messages.push(ChatMessage {
+        role: MessageRole::User,
+        content: prompt.clone(),
+        timestamp: std::time::Instant::now(),
+        tool_call_id: None,
+        tool_input: None,
+        tool_result: None,
+    });
+    app.scroll_offset = 0;
+    app.auto_scroll = true;
+
+    let turn = session.run_turn_controlled(UserInput { prompt })?;
+    let tx = app.event_tx.clone();
+    let forwarder_id = *next_forwarder_id;
+    *next_forwarder_id = next_forwarder_id.saturating_add(1);
+    *active_forwarder = Some(spawn_turn_forwarder(forwarder_id, turn, tx));
+    Ok(())
 }
 
 fn resolve_workspace_root(path: Option<PathBuf>) -> Result<PathBuf> {
