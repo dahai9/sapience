@@ -211,6 +211,7 @@ fn handle_input(
         KeyCode::Enter => {
             if matches!(app.state, AppState::Idle) && !app.input_buffer.is_empty() {
                 let prompt = std::mem::take(&mut app.input_buffer);
+                app.record_input_history(&prompt);
                 app.move_input_cursor_home();
                 app.messages.push(ChatMessage {
                     role: MessageRole::User,
@@ -242,6 +243,12 @@ fn handle_input(
         }
         KeyCode::Right => {
             app.move_input_cursor_right();
+        }
+        KeyCode::Up => {
+            app.recall_previous_input();
+        }
+        KeyCode::Down => {
+            app.recall_next_input();
         }
         KeyCode::Home => {
             app.move_input_cursor_home();

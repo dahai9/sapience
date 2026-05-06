@@ -7,6 +7,8 @@ use tokio::sync::mpsc;
 
 use crate::event::TuiEvent;
 
+const MAX_INPUT_HISTORY: usize = 100;
+
 /// Application state machine.
 #[derive(Debug)]
 pub enum AppState {
@@ -74,6 +76,12 @@ pub struct App {
     pub input_buffer: String,
     /// Cursor position in input buffer.
     pub input_cursor: usize,
+    /// Submitted prompts available for keyboard recall.
+    pub input_history: Vec<String>,
+    /// Current index into input history when browsing with Up/Down.
+    pub input_history_index: Option<usize>,
+    /// Draft input restored after browsing past the newest history item.
+    pub input_history_draft: String,
     /// Scroll offset (lines from bottom).
     pub scroll_offset: usize,
     /// Whether auto-scroll is enabled.
@@ -100,6 +108,9 @@ impl App {
             active_tool_calls: Vec::new(),
             input_buffer: String::new(),
             input_cursor: 0,
+            input_history: Vec::new(),
+            input_history_index: None,
+            input_history_draft: String::new(),
             scroll_offset: 0,
             auto_scroll: true,
             event_tx,
@@ -117,6 +128,7 @@ impl App {
 
     /// Inserts a character at the current input cursor.
     pub fn insert_input_char(&mut self, ch: char) {
+        self.stop_browsing_input_history();
         self.clamp_input_cursor_to_char_boundary();
         self.input_buffer.insert(self.input_cursor, ch);
         self.input_cursor += ch.len_utf8();
@@ -124,6 +136,7 @@ impl App {
 
     /// Deletes the character before the current input cursor.
     pub fn backspace_input_char(&mut self) {
+        self.stop_browsing_input_history();
         self.clamp_input_cursor_to_char_boundary();
         if self.input_cursor == 0 {
             return;
@@ -139,6 +152,7 @@ impl App {
 
     /// Deletes the character at the current input cursor.
     pub fn delete_input_char(&mut self) {
+        self.stop_browsing_input_history();
         self.clamp_input_cursor_to_char_boundary();
         if self.input_cursor >= self.input_buffer.len() {
             return;
@@ -190,6 +204,61 @@ impl App {
         self.scroll_offset = self.scroll_offset.saturating_sub(lines);
         if self.scroll_offset == 0 {
             self.auto_scroll = true;
+        }
+    }
+
+    /// Records a submitted prompt for later keyboard recall.
+    pub fn record_input_history(&mut self, prompt: &str) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        if self.input_history.last().is_none_or(|last| last != prompt) {
+            self.input_history.push(prompt.to_owned());
+            if self.input_history.len() > MAX_INPUT_HISTORY {
+                self.input_history.remove(0);
+            }
+        }
+        self.input_history_index = None;
+        self.input_history_draft.clear();
+    }
+
+    /// Recalls the previous submitted prompt into the input buffer.
+    pub fn recall_previous_input(&mut self) {
+        if self.input_history.is_empty() {
+            return;
+        }
+        let index = if let Some(index) = self.input_history_index {
+            index.saturating_sub(1)
+        } else {
+            self.input_history_draft.clone_from(&self.input_buffer);
+            self.input_history.len().saturating_sub(1)
+        };
+        self.input_history_index = Some(index);
+        self.input_buffer.clone_from(&self.input_history[index]);
+        self.move_input_cursor_end();
+    }
+
+    /// Recalls the next submitted prompt, or restores the draft after newest history.
+    pub fn recall_next_input(&mut self) {
+        let Some(index) = self.input_history_index else {
+            return;
+        };
+        let next_index = index + 1;
+        if next_index < self.input_history.len() {
+            self.input_history_index = Some(next_index);
+            self.input_buffer
+                .clone_from(&self.input_history[next_index]);
+        } else {
+            self.input_history_index = None;
+            self.input_buffer = std::mem::take(&mut self.input_history_draft);
+        }
+        self.move_input_cursor_end();
+    }
+
+    fn stop_browsing_input_history(&mut self) {
+        if self.input_history_index.is_some() {
+            self.input_history_index = None;
+            self.input_history_draft.clear();
         }
     }
 
@@ -397,5 +466,61 @@ mod tests {
         app.scroll_chat_down(10);
         assert_eq!(app.scroll_offset, 0);
         assert!(app.auto_scroll);
+    }
+
+    #[test]
+    fn input_history_recalls_prompts_and_restores_draft() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+
+        app.record_input_history("first");
+        app.record_input_history("second");
+        app.insert_input_char('草');
+        app.insert_input_char('稿');
+
+        app.recall_previous_input();
+        assert_eq!(app.input_buffer, "second");
+        assert_eq!(app.input_cursor, "second".len());
+
+        app.recall_previous_input();
+        assert_eq!(app.input_buffer, "first");
+
+        app.recall_next_input();
+        assert_eq!(app.input_buffer, "second");
+
+        app.recall_next_input();
+        assert_eq!(app.input_buffer, "草稿");
+        assert!(app.input_history_index.is_none());
+        assert_eq!(app.input_cursor, "草稿".len());
+    }
+
+    #[test]
+    fn input_history_skips_blank_prompts_and_adjacent_duplicates() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+
+        app.record_input_history("   ");
+        app.record_input_history("repeat");
+        app.record_input_history("repeat");
+        app.record_input_history("other");
+        app.record_input_history("repeat");
+
+        assert_eq!(
+            app.input_history,
+            vec!["repeat".to_owned(), "other".to_owned(), "repeat".to_owned()]
+        );
+    }
+
+    #[test]
+    fn editing_recalled_input_exits_history_browsing() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+
+        app.record_input_history("previous");
+        app.recall_previous_input();
+        app.insert_input_char('!');
+
+        assert!(app.input_history_index.is_none());
+        assert_eq!(app.input_buffer, "previous!");
     }
 }
