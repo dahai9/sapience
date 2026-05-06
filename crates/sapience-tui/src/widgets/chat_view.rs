@@ -58,10 +58,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     } else if matches!(app.state, AppState::Busy) {
         let spinner_char = ['\u{25b1}', '\u{25b2}', '\u{25b3}', '\u{25b0}']
             [usize::try_from(app.tick_count % 4).unwrap_or(0)];
-        let tool_label = app.active_tool_name.as_deref().map_or_else(
-            || "Thinking...".to_string(),
-            |name| format!("Running {name}..."),
-        );
+        let tool_label = active_tool_label(app);
         lines.push(Line::from(vec![
             Span::styled(
                 format!("{spinner_char} "),
@@ -114,6 +111,21 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
     let paragraph = Paragraph::new(visible_lines).wrap(Wrap { trim: false });
     frame.render_widget(paragraph, inner);
+}
+
+fn active_tool_label(app: &App) -> String {
+    app.active_tool_name.as_deref().map_or_else(
+        || "Thinking...".to_owned(),
+        |name| {
+            let elapsed = app
+                .active_tool_elapsed()
+                .map(|elapsed| {
+                    format_elapsed_ms(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+                })
+                .map_or_else(String::new, |elapsed| format!(" ({elapsed})"));
+            format!("Running {name}{elapsed}...")
+        },
+    )
 }
 
 fn render_message(msg: &ChatMessage) -> Vec<Line<'static>> {
@@ -385,8 +397,11 @@ mod tests {
 
     use sapience_protocol::{ToolCallId, ToolCallResult};
 
-    use super::{OutputPreviewLine, format_elapsed_ms, render_message, select_output_lines};
-    use crate::app::{ChatMessage, MessageRole};
+    use super::{
+        OutputPreviewLine, active_tool_label, format_elapsed_ms, render_message,
+        select_output_lines,
+    };
+    use crate::app::{App, ChatMessage, MessageRole, ToolCallEntry};
 
     fn line_text(line: &ratatui::text::Line<'static>) -> String {
         line.spans
@@ -488,6 +503,22 @@ mod tests {
         assert_eq!(format_elapsed_ms(42), "42ms");
         assert_eq!(format_elapsed_ms(1_234), "1.2s");
         assert_eq!(format_elapsed_ms(12_345), "12s");
+    }
+
+    #[test]
+    fn active_tool_label_includes_running_duration() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut app = App::new(tx);
+        app.active_tool_name = Some("exec_command".to_owned());
+        app.active_tool_calls.push(ToolCallEntry {
+            name: "exec_command".to_owned(),
+            call_id: "call-1".to_owned(),
+            started_at: Instant::now()
+                .checked_sub(std::time::Duration::from_millis(1_234))
+                .expect("test elapsed duration should be valid"),
+        });
+
+        assert!(active_tool_label(&app).starts_with("Running exec_command (1."));
     }
 
     #[test]

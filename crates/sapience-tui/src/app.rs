@@ -230,6 +230,16 @@ impl App {
         }
     }
 
+    /// Returns elapsed runtime for the currently active tool, if any.
+    pub fn active_tool_elapsed(&self) -> Option<Duration> {
+        let active_name = self.active_tool_name.as_deref()?;
+        self.active_tool_calls
+            .iter()
+            .rev()
+            .find(|call| call.name == active_name)
+            .map(|call| call.started_at.elapsed())
+    }
+
     /// Marks the current turn interrupted and returns to idle.
     pub fn interrupt_turn(&mut self) {
         if !self.current_streaming_text.is_empty() {
@@ -572,6 +582,30 @@ mod tests {
         app.scroll_chat_down(10);
         assert_eq!(app.scroll_offset, 0);
         assert!(app.auto_scroll);
+    }
+
+    #[test]
+    fn active_tool_elapsed_uses_matching_active_tool_call() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+        app.active_tool_name = Some("exec_command".to_owned());
+        app.active_tool_calls.push(super::ToolCallEntry {
+            name: "other".to_owned(),
+            call_id: "call-other".to_owned(),
+            started_at: std::time::Instant::now(),
+        });
+        app.active_tool_calls.push(super::ToolCallEntry {
+            name: "exec_command".to_owned(),
+            call_id: "call-1".to_owned(),
+            started_at: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(1_234))
+                .expect("test elapsed duration should be valid"),
+        });
+
+        assert!(
+            app.active_tool_elapsed()
+                .is_some_and(|elapsed| { elapsed >= std::time::Duration::from_millis(1_000) })
+        );
     }
 
     #[test]
