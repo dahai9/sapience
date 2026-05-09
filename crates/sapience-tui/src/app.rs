@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use crate::event::TuiEvent;
 
 const MAX_INPUT_HISTORY: usize = 100;
+const HELP_NOTICE: &str = "Commands: /help, /clear, /quit\nInput: Enter sends, Alt-Enter adds a line, Up/Down history\nEditing: Ctrl-A/E move, Ctrl-U/K clear, Backspace/Delete edit\nRuntime: Ctrl-C or Esc interrupts a running turn\nScroll: mouse wheel or PageUp/PageDown";
 
 /// Application state machine.
 #[derive(Debug)]
@@ -271,6 +272,14 @@ impl App {
         self.auto_scroll = true;
         self.error_message = None;
         self.notice_message = Some("Session cleared".to_owned());
+    }
+
+    /// Shows TUI help without changing conversation state.
+    pub fn show_help(&mut self) {
+        self.error_message = None;
+        self.notice_message = Some(HELP_NOTICE.to_owned());
+        self.scroll_offset = 0;
+        self.auto_scroll = true;
     }
 
     /// Records a submitted prompt for later keyboard recall.
@@ -739,5 +748,31 @@ mod tests {
         assert_eq!(app.notice_message.as_deref(), Some("Session cleared"));
         assert!(app.error_message.is_none());
         assert_eq!(app.input_history, vec!["remember this".to_owned()]);
+    }
+
+    #[test]
+    fn show_help_sets_notice_without_clearing_conversation() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+        app.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "hello".to_owned(),
+            timestamp: std::time::Instant::now(),
+            tool_call_id: None,
+            tool_input: None,
+            tool_result: None,
+        });
+        app.error_message = Some("old error".to_owned());
+
+        app.show_help();
+
+        assert_eq!(app.messages.len(), 1);
+        assert!(
+            app.notice_message.as_deref().is_some_and(|notice| {
+                notice.contains("/clear") && notice.contains("Alt-Enter")
+            })
+        );
+        assert!(app.error_message.is_none());
+        assert!(app.auto_scroll);
     }
 }

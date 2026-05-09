@@ -33,6 +33,7 @@ type Tui = Terminal<CrosstermBackend<Stdout>>;
 #[derive(Debug, Eq, PartialEq)]
 enum TuiCommand {
     Clear,
+    Help,
     Quit,
 }
 
@@ -319,6 +320,12 @@ fn handle_tui_command(
             app.clear_session_view();
             Ok(false)
         }
+        Some(TuiCommand::Help) => {
+            app.input_buffer.clear();
+            app.move_input_cursor_home();
+            app.show_help();
+            Ok(false)
+        }
         Some(TuiCommand::Quit) => {
             app.input_buffer.clear();
             app.move_input_cursor_home();
@@ -332,6 +339,7 @@ fn handle_tui_command(
 fn parse_tui_command(input: &str) -> Option<TuiCommand> {
     match input.trim() {
         "/clear" => Some(TuiCommand::Clear),
+        "/help" => Some(TuiCommand::Help),
         "/quit" => Some(TuiCommand::Quit),
         _ => None,
     }
@@ -415,10 +423,13 @@ mod tests {
     use super::{TuiCommand, parse_tui_command};
 
     #[test]
-    fn parse_tui_command_accepts_clear_and_quit() {
+    fn parse_tui_command_accepts_help_clear_and_quit() {
+        assert_eq!(parse_tui_command("/help"), Some(TuiCommand::Help));
+        assert_eq!(parse_tui_command("  /help  "), Some(TuiCommand::Help));
         assert_eq!(parse_tui_command("/clear"), Some(TuiCommand::Clear));
         assert_eq!(parse_tui_command("  /clear  "), Some(TuiCommand::Clear));
         assert_eq!(parse_tui_command("/quit"), Some(TuiCommand::Quit));
+        assert_eq!(parse_tui_command("/help now"), None);
         assert_eq!(parse_tui_command("/clear now"), None);
         assert_eq!(parse_tui_command("explain /clear"), None);
     }

@@ -1302,6 +1302,7 @@ impl AnthropicRequestError {
 struct AnthropicStreamState {
     output_text: String,
     pending_tool_calls: BTreeMap<usize, PendingToolCall>,
+    stop_reason: Option<String>,
     terminal_seen: bool,
 }
 
@@ -1318,15 +1319,11 @@ impl AnthropicStreamState {
 
         match event_type {
             "message_start" => Self::handle_message_start(&event.data),
+            "message_delta" => self.handle_message_delta(&event.data),
             "content_block_start" => self.handle_content_block_start(&event.data),
             "content_block_delta" => self.handle_content_block_delta(&event.data),
             "content_block_stop" => self.handle_content_block_stop(&event.data),
-            "message_stop" => {
-                self.terminal_seen = true;
-                Ok(AnthropicStreamAction::Stop(vec![ModelEvent::Completed(
-                    std::mem::take(&mut self.output_text),
-                )]))
-            }
+            "message_stop" => Ok(self.handle_message_stop()),
             "error" => {
                 let payload: serde_json::Value = serde_json::from_str(&event.data)
                     .unwrap_or_else(|_| serde_json::json!({"raw": event.data}));
@@ -1350,6 +1347,37 @@ impl AnthropicStreamState {
         // Emitting ResponseCreated would cause the runtime to switch to
         // incremental-only messages, dropping all prior conversation context.
         Ok(AnthropicStreamAction::Continue(Vec::new()))
+    }
+
+    fn handle_message_delta(&mut self, data: &str) -> Result<AnthropicStreamAction> {
+        let payload: serde_json::Value = serde_json::from_str(data)
+            .with_context(|| format!("failed to parse Anthropic message_delta: {data}"))?;
+
+        if let Some(stop_reason) = payload
+            .get("delta")
+            .and_then(|delta| delta.get("stop_reason"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|stop_reason| !stop_reason.is_empty())
+        {
+            self.stop_reason = Some(stop_reason.to_owned());
+        }
+
+        Ok(AnthropicStreamAction::Continue(Vec::new()))
+    }
+
+    fn handle_message_stop(&mut self) -> AnthropicStreamAction {
+        self.terminal_seen = true;
+
+        if self.stop_reason.as_deref() == Some("max_tokens") {
+            return AnthropicStreamAction::Stop(vec![ModelEvent::Failed(
+                "Anthropic response stopped because max_tokens was reached before the turn completed"
+                    .to_owned(),
+            )]);
+        }
+
+        AnthropicStreamAction::Stop(vec![ModelEvent::Completed(std::mem::take(
+            &mut self.output_text,
+        ))])
     }
 
     fn handle_content_block_start(&mut self, data: &str) -> Result<AnthropicStreamAction> {
@@ -2183,6 +2211,9 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text
 event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null}}
+
 event: message_stop
 data: {"type":"message_stop"}
 
@@ -2195,6 +2226,36 @@ data: {"type":"message_stop"}
                 ModelEvent::MessageDelta("Hello".to_owned()),
                 ModelEvent::MessageDelta(" world".to_owned()),
                 ModelEvent::Completed("Hello world".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_events_report_max_tokens_as_failure() {
+        let events = anthropic_model_events_from_sse_text(
+            r#"event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#,
+        );
+
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::MessageDelta("Partial".to_owned()),
+                ModelEvent::Failed(
+                    "Anthropic response stopped because max_tokens was reached before the turn completed"
+                        .to_owned()
+                ),
             ]
         );
     }

@@ -75,12 +75,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
     // Show status messages.
     if let Some(notice) = &app.notice_message {
-        lines.push(Line::from(Span::styled(
-            notice.clone(),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )));
+        lines.extend(render_notice_lines(notice));
     }
 
     if let Some(err) = &app.error_message {
@@ -126,6 +121,20 @@ fn active_tool_label(app: &App) -> String {
             format!("Running {name}{elapsed}...")
         },
     )
+}
+
+fn render_notice_lines(notice: &str) -> Vec<Line<'static>> {
+    notice
+        .lines()
+        .map(|line| {
+            Line::from(Span::styled(
+                line.to_owned(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        })
+        .collect()
 }
 
 fn render_message(msg: &ChatMessage) -> Vec<Line<'static>> {
@@ -180,37 +189,143 @@ fn render_tool_call_message(name: &str, msg: &ChatMessage) -> Vec<Line<'static>>
         return render_exec_command_message(msg);
     }
 
-    let mut lines = vec![Line::from(vec![
-        Span::styled(
-            format!("[tool: {name}] "),
-            Style::default().fg(Color::Yellow),
-        ),
-        Span::styled(
-            truncate_str(&msg.content, 120),
-            Style::default().fg(Color::DarkGray),
-        ),
-    ])];
+    render_generic_tool_message(name, msg)
+}
 
-    if let Some(result) = &msg.tool_result {
-        let status_color = if result.success {
-            Color::Green
-        } else {
-            Color::Red
-        };
-        let status = if result.success { "success" } else { "failed" };
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("[{name}: {status}] "),
-                Style::default().fg(status_color),
-            ),
-            Span::styled(
-                truncate_str(&result.output_text, 200),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
+fn render_generic_tool_message(name: &str, msg: &ChatMessage) -> Vec<Line<'static>> {
+    let result = msg.tool_result.as_ref();
+    let success = result.map(|result| result.success);
+    let bullet_style = match success {
+        Some(true) => Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD),
+        Some(false) => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        None => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    };
+    let verb = match success {
+        Some(true) => "Finished",
+        Some(false) => "Failed",
+        None => "Running",
+    };
+    let summary = msg
+        .tool_input
+        .as_ref()
+        .map_or_else(String::new, |input| summarize_tool_input(name, input));
+
+    let mut header = Line::from(vec![
+        Span::styled("\u{2022}", bullet_style),
+        Span::from(" "),
+        Span::styled(verb, Style::default().add_modifier(Modifier::BOLD)),
+        Span::from(" "),
+        Span::styled(name.to_owned(), Style::default().fg(Color::Yellow)),
+    ]);
+
+    if !summary.is_empty() {
+        header.push_span(Span::from(" "));
+        header.push_span(Span::styled(summary, Style::default().fg(Color::Cyan)));
     }
 
+    if let Some(result) = result
+        && let Some(elapsed) = result
+            .metadata
+            .get("elapsed_ms")
+            .and_then(serde_json::Value::as_u64)
+            .map(format_elapsed_ms)
+    {
+        header.push_span(Span::styled(
+            format!(" after {elapsed}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
+    let mut lines = vec![header];
+    if let Some(result) = result {
+        lines.extend(render_command_output(&result.output_text));
+    }
     lines
+}
+
+fn summarize_tool_input(name: &str, input: &serde_json::Value) -> String {
+    match name {
+        "list_files" => summarize_list_files_input(input),
+        "read_file" | "open" => json_string_field(input, "path").unwrap_or_default(),
+        "search_text" => summarize_search_input(input, "query", "path"),
+        "find_file" => summarize_find_file_input(input),
+        "search_file" => summarize_search_input(input, "search_term", "file"),
+        "search_dir" => summarize_search_input(input, "search_term", "dir"),
+        "goto" => json_usize_field(input, "line_number")
+            .map(|line| format!("line {line}"))
+            .unwrap_or_default(),
+        "scroll_down" | "scroll_up" => String::new(),
+        "edit" => summarize_edit_input(input),
+        "apply_patch" => "patch".to_owned(),
+        "write_stdin" => json_string_field(input, "session_id")
+            .map(|session_id| format!("session {session_id}"))
+            .unwrap_or_default(),
+        _ => truncate_str(&compact_json(input), 120),
+    }
+}
+
+fn summarize_list_files_input(input: &serde_json::Value) -> String {
+    let path = json_string_field(input, "path").unwrap_or_else(|| ".".to_owned());
+    let recursive = input
+        .get("recursive")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    if recursive {
+        format!("{path} recursively")
+    } else {
+        path
+    }
+}
+
+fn summarize_find_file_input(input: &serde_json::Value) -> String {
+    let file_name = json_string_field(input, "file_name").unwrap_or_default();
+    let Some(dir) = json_string_field(input, "dir").filter(|dir| !dir.is_empty()) else {
+        return file_name;
+    };
+    format!("{file_name} in {dir}")
+}
+
+fn summarize_search_input(input: &serde_json::Value, needle_key: &str, scope_key: &str) -> String {
+    let needle = json_string_field(input, needle_key).unwrap_or_default();
+    let scope = json_string_field(input, scope_key).unwrap_or_else(|| ".".to_owned());
+    if needle.is_empty() {
+        scope
+    } else {
+        format!("\"{needle}\" in {scope}")
+    }
+}
+
+fn summarize_edit_input(input: &serde_json::Value) -> String {
+    let path = json_string_field(input, "path").unwrap_or_else(|| "current file".to_owned());
+    let start = json_usize_field(input, "start_line");
+    let end = json_usize_field(input, "end_line");
+    match (start, end) {
+        (Some(start), Some(end)) => format!("{path} lines {start}-{end}"),
+        _ => path,
+    }
+}
+
+fn json_string_field(input: &serde_json::Value, key: &str) -> Option<String> {
+    input
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn json_usize_field(input: &serde_json::Value, key: &str) -> Option<usize> {
+    input
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+}
+
+fn compact_json(input: &serde_json::Value) -> String {
+    serde_json::to_string(input).unwrap_or_default()
 }
 
 fn render_exec_command_message(msg: &ChatMessage) -> Vec<Line<'static>> {
@@ -399,7 +514,7 @@ mod tests {
 
     use super::{
         OutputPreviewLine, active_tool_label, format_elapsed_ms, render_message,
-        select_output_lines,
+        render_notice_lines, select_output_lines,
     };
     use crate::app::{App, ChatMessage, MessageRole, ToolCallEntry};
 
@@ -414,6 +529,23 @@ mod tests {
         ChatMessage {
             role: MessageRole::ToolCall {
                 name: "exec_command".to_owned(),
+            },
+            content: serde_json::to_string_pretty(&input).expect("input should serialize"),
+            timestamp: Instant::now(),
+            tool_call_id: Some("call-1".to_owned()),
+            tool_input: Some(input),
+            tool_result: result,
+        }
+    }
+
+    fn tool_message(
+        name: &str,
+        input: serde_json::Value,
+        result: Option<ToolCallResult>,
+    ) -> ChatMessage {
+        ChatMessage {
+            role: MessageRole::ToolCall {
+                name: name.to_owned(),
             },
             content: serde_json::to_string_pretty(&input).expect("input should serialize"),
             timestamp: Instant::now(),
@@ -499,6 +631,53 @@ mod tests {
     }
 
     #[test]
+    fn generic_tool_result_renders_structured_summary_and_output() {
+        let rendered = render_message(&tool_message(
+            "list_files",
+            serde_json::json!({
+                "path": "crates/sapience-runtime/src",
+                "recursive": true,
+            }),
+            Some(ToolCallResult {
+                tool_call_id: ToolCallId("call-1".to_owned()),
+                tool_name: "list_files".to_owned(),
+                success: true,
+                output_text:
+                    "crates/sapience-runtime/src/context.rs\ncrates/sapience-runtime/src/lib.rs\n"
+                        .to_owned(),
+                metadata: serde_json::json!({
+                    "elapsed_ms": 1_234,
+                }),
+            }),
+        ));
+        let rendered = rendered.iter().map(line_text).collect::<Vec<_>>();
+
+        assert_eq!(
+            rendered[0],
+            "\u{2022} Finished list_files crates/sapience-runtime/src recursively after 1.2s"
+        );
+        assert_eq!(
+            rendered[1],
+            "  \u{2514} crates/sapience-runtime/src/context.rs"
+        );
+        assert_eq!(rendered[2], "    crates/sapience-runtime/src/lib.rs");
+    }
+
+    #[test]
+    fn generic_tool_call_renders_running_summary_without_raw_json() {
+        let rendered = render_message(&tool_message(
+            "open",
+            serde_json::json!({ "path": "crates/sapience-protocol/src/lib.rs" }),
+            None,
+        ));
+
+        assert_eq!(
+            line_text(&rendered[0]),
+            "\u{2022} Running open crates/sapience-protocol/src/lib.rs"
+        );
+    }
+
+    #[test]
     fn elapsed_duration_formats_short_and_long_values() {
         assert_eq!(format_elapsed_ms(42), "42ms");
         assert_eq!(format_elapsed_ms(1_234), "1.2s");
@@ -519,6 +698,16 @@ mod tests {
         });
 
         assert!(active_tool_label(&app).starts_with("Running exec_command (1."));
+    }
+
+    #[test]
+    fn notice_rendering_splits_multiline_help() {
+        let rendered = render_notice_lines("one\ntwo")
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(rendered, vec!["one", "two"]);
     }
 
     #[test]

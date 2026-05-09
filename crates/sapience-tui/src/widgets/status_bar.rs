@@ -43,7 +43,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .filter(|m| matches!(m.role, crate::app::MessageRole::User))
         .count();
-    let right = format!(" turn {turn_count} | /clear /quit | Up/Down history | Ctrl-D quit ");
+    let right = format!(" turn {turn_count} | /help | Up/Down history | Ctrl-D quit ");
 
     let gap_width = area
         .width
