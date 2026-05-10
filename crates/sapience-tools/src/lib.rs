@@ -4,6 +4,7 @@ mod codex;
 mod codex_apply_patch;
 /// PTY-backed interactive shell session management.
 pub mod process_store;
+pub mod self_modify;
 mod shared;
 mod shell;
 mod swe;
@@ -20,6 +21,7 @@ pub use codex::{
     ApplyPatchTool, ListFilesTool, ReadFileTool, SearchTextTool, register_codex_edit_tools,
     register_codex_read_tools,
 };
+pub use self_modify::{SelfModifyTool, register_self_modify_tools};
 pub use shell::{ExecCommandTool, WriteStdinTool, register_shell_tools};
 pub use swe::{
     EditTool, FindFileTool, GotoTool, OpenTool, ScrollDownTool, ScrollUpTool, SearchDirTool,

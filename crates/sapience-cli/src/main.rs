@@ -18,14 +18,15 @@ use sapience_runtime::{
     self_update::{
         CandidateUpdateCommand, CommandPlan, FeatureRequest, IdleSelfUpdateMode,
         IdleSelfUpdatePolicy, IdleSelfUpdateScheduler, IdleSelfUpdateSource, IdleSelfUpdateTick,
-        SelfUpdateCommitPolicy, SelfUpdateExecutionOptions, SelfUpdateExecutor, SelfUpdatePlanner,
+        IdleSelfUpdateTickReport, IdleSelfUpdateTickStatus, SelfUpdateCommitPolicy,
+        SelfUpdateExecutionOptions, SelfUpdateExecutor, SelfUpdatePlanner,
         SelfUpdateRollbackPolicy, SelfUpdateRunOptions, SelfUpdateRunSource, SelfUpdateRunner,
         render_changelog, render_execution_changelog,
     },
 };
 use sapience_tools::{
-    ToolRegistry, register_codex_edit_tools, register_codex_read_tools, register_shell_tools,
-    register_swe_edit_tools, register_swe_read_tools,
+    ToolRegistry, register_codex_edit_tools, register_codex_read_tools, register_self_modify_tools,
+    register_shell_tools, register_swe_edit_tools, register_swe_read_tools,
 };
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use unicode_width::UnicodeWidthChar;
@@ -66,7 +67,7 @@ async fn main() -> Result<()> {
         if cli_args.swe_bench_prediction.is_some() {
             bail!("--swe-bench-prediction requires a non-empty prompt");
         }
-        run_interactive(runtime).await
+        run_interactive(runtime, workspace_root).await
     } else {
         run_single_turn(&runtime, prompt, cli_args.output_format).await?;
         if let Some(prediction_path) = &cli_args.swe_bench_prediction {
@@ -120,6 +121,7 @@ fn build_tool_registry(toolset: Toolset) -> ToolRegistry {
         }
     }
     register_shell_tools(&mut tool_registry);
+    register_self_modify_tools(&mut tool_registry);
     tool_registry
 }
 
@@ -659,7 +661,13 @@ fn run_self_update_command(args: &CliArgs) -> Result<()> {
                 ..SelfUpdateExecutionOptions::default()
             },
         )?;
-        let changelog = render_execution_changelog(&proposal, &report);
+        let git_trace = sapience_runtime::self_update::SelfUpdateGitTrace {
+            baseline_ref: String::new(),
+            final_ref: String::new(),
+            accepted_commit: None,
+            changelog_path: None,
+        };
+        let changelog = render_execution_changelog(&proposal, &report, &git_trace);
         match args.output_format {
             OutputFormat::Human => {
                 println!("{changelog}");
@@ -1285,18 +1293,79 @@ async fn run_single_turn(
     print_turn_events(events, output_format).await
 }
 
-async fn run_interactive(runtime: Runtime<Box<dyn ModelClient>>) -> Result<()> {
+#[allow(clippy::too_many_lines)]
+async fn run_interactive(
+    runtime: Runtime<Box<dyn ModelClient>>,
+    workspace_root: PathBuf,
+) -> Result<()> {
     let session = runtime.start_session(SessionId("local-session".to_owned()));
     let mut ctrl_c_state = CtrlCState::default();
+    let mut current_goal_plan: Option<sapience_runtime::self_update::GoalPlan> = None;
+    let mut history_lines: Vec<String> = Vec::new();
+    let idle_policy = IdleSelfUpdatePolicy {
+        enabled: true,
+        min_idle_seconds: 30,
+        require_clean_worktree: false,
+        max_runs_per_window: 1,
+    };
+    let mut idle_runs_in_window: u32 = 0;
+    let mut last_idle_check = std::time::Instant::now();
     println!(
-        "sapience interactive mode. Commands: /clear, /quit. During a turn: Esc or Ctrl-C interrupts; Ctrl-C twice quits."
+        "sapience interactive mode. Commands: /clear, /quit, /self-update, /goals. During a turn: Esc or Ctrl-C interrupts; Ctrl-C twice quits."
     );
 
     loop {
         print!("sapience> ");
         io::stdout().flush()?;
 
-        match read_repl_action(&mut ctrl_c_state)? {
+        // Use poll-based input with 1s timeout for idle detection
+        let action = if crossterm::event::poll(Duration::from_secs(1))? {
+            read_repl_action(&mut ctrl_c_state)?
+        } else {
+            // No input for 1 second — check idle threshold
+            let idle_secs = last_idle_check.elapsed().as_secs();
+            if idle_policy.enabled
+                && idle_secs >= idle_policy.min_idle_seconds
+                && idle_runs_in_window < idle_policy.max_runs_per_window
+            {
+                idle_runs_in_window += 1;
+                last_idle_check = std::time::Instant::now();
+                match run_idle_self_update(&workspace_root, &history_lines) {
+                    Ok(report) => {
+                        if report.status == IdleSelfUpdateTickStatus::Proposed {
+                            println!("\n[idle self-update] {}", report.summary);
+                            if let Some(proposal) = &report.proposal {
+                                println!("  title: {}", proposal.title);
+                                println!("  rationale: {}", proposal.rationale);
+                            }
+                            if let Some(goal_plan) = &report.goal_plan {
+                                current_goal_plan = Some(goal_plan.clone());
+                                println!(
+                                    "  active goals: {}",
+                                    goal_plan
+                                        .active_goals
+                                        .iter()
+                                        .map(|g| g.description.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                );
+                            }
+                        } else if report.status == IdleSelfUpdateTickStatus::Ran {
+                            println!("\n[idle self-update] {}", report.summary);
+                            if let Some(run_report) = &report.run_report {
+                                println!("  status: {:?}", run_report.status);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[idle self-update error] {err}");
+                    }
+                }
+            }
+            ReplAction::Empty
+        };
+
+        match action {
             ReplAction::Empty => {}
             ReplAction::Clear => {
                 ctrl_c_state.reset();
@@ -1304,8 +1373,75 @@ async fn run_interactive(runtime: Runtime<Box<dyn ModelClient>>) -> Result<()> {
                 println!("session context cleared");
             }
             ReplAction::Exit => return Ok(()),
+            ReplAction::SelfUpdate => {
+                ctrl_c_state.reset();
+                last_idle_check = std::time::Instant::now();
+                match run_self_update_from_repl(&workspace_root, &history_lines) {
+                    Ok(report) => {
+                        println!("\n{}", report.summary);
+                        if let Some(goal_plan) = &report.goal_plan {
+                            current_goal_plan = Some(goal_plan.clone());
+                            println!("Active goals:");
+                            for goal in &goal_plan.active_goals {
+                                println!("  [{:?}] {}", goal.priority, goal.description);
+                            }
+                            if !goal_plan.next_steps.is_empty() {
+                                println!("Next steps:");
+                                for step in &goal_plan.next_steps {
+                                    println!("  - {step}");
+                                }
+                            }
+                        }
+                        if let Some(run_report) = &report.run_report {
+                            println!("Update status: {:?}", run_report.status);
+                            if let Some(changelog_path) = &run_report.git_trace.changelog_path {
+                                println!("Changelog: {changelog_path}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("self-update error: {err}");
+                    }
+                }
+            }
+            ReplAction::Goals => {
+                if let Some(goal_plan) = &current_goal_plan {
+                    println!("\nCurrent goal plan:");
+                    println!("  Active goals:");
+                    for goal in &goal_plan.active_goals {
+                        println!(
+                            "    [{:?}] [{:?}] {}",
+                            goal.priority, goal.status, goal.description
+                        );
+                    }
+                    if !goal_plan.retained_goals.is_empty() {
+                        println!("  Retained goals:");
+                        for goal in &goal_plan.retained_goals {
+                            println!("    [{:?}] {}", goal.priority, goal.description);
+                        }
+                    }
+                    if !goal_plan.retired_goals.is_empty() {
+                        println!("  Retired goals:");
+                        for goal in &goal_plan.retired_goals {
+                            println!("    {}", goal.description);
+                        }
+                    }
+                    if !goal_plan.next_steps.is_empty() {
+                        println!("  Next steps:");
+                        for step in &goal_plan.next_steps {
+                            println!("    - {step}");
+                        }
+                    }
+                    println!("  Rationale: {}", goal_plan.rationale);
+                } else {
+                    println!("No active goal plan. Run /self-update to generate one.");
+                }
+            }
             ReplAction::Prompt(prompt) => {
                 ctrl_c_state.reset();
+                last_idle_check = std::time::Instant::now();
+                idle_runs_in_window = 0;
+                history_lines.push(format!("user: {prompt}"));
                 if run_session_turn(&session, prompt, &mut ctrl_c_state).await? == TurnOutcome::Quit
                 {
                     return Ok(());
@@ -1313,6 +1449,38 @@ async fn run_interactive(runtime: Runtime<Box<dyn ModelClient>>) -> Result<()> {
             }
         }
     }
+}
+
+fn run_idle_self_update(
+    workspace_root: &Path,
+    history_lines: &[String],
+) -> Result<IdleSelfUpdateTickReport> {
+    let history_text = history_lines.join("\n");
+    let scheduler =
+        IdleSelfUpdateScheduler::for_workspace(workspace_root, IdleSelfUpdatePolicy::default())?;
+    let tick = IdleSelfUpdateTick {
+        idle_seconds: 30,
+        runs_started_in_window: 0,
+        source: IdleSelfUpdateSource::History(history_text),
+        mode: IdleSelfUpdateMode::ProposalOnly,
+    };
+    scheduler.tick(tick)
+}
+
+fn run_self_update_from_repl(
+    workspace_root: &Path,
+    history_lines: &[String],
+) -> Result<IdleSelfUpdateTickReport> {
+    let history_text = history_lines.join("\n");
+    let scheduler =
+        IdleSelfUpdateScheduler::for_workspace(workspace_root, IdleSelfUpdatePolicy::default())?;
+    let tick = IdleSelfUpdateTick {
+        idle_seconds: 0,
+        runs_started_in_window: 0,
+        source: IdleSelfUpdateSource::History(history_text),
+        mode: IdleSelfUpdateMode::ProposalOnly,
+    };
+    scheduler.tick(tick)
 }
 
 async fn run_session_turn(
@@ -1376,6 +1544,8 @@ enum ReplAction {
     Empty,
     Clear,
     Exit,
+    SelfUpdate,
+    Goals,
     Prompt(String),
 }
 
@@ -1385,6 +1555,8 @@ fn parse_repl_action(input: &str) -> ReplAction {
         "" => ReplAction::Empty,
         "/clear" => ReplAction::Clear,
         "/quit" => ReplAction::Exit,
+        "/self-update" => ReplAction::SelfUpdate,
+        "/goals" => ReplAction::Goals,
         prompt => ReplAction::Prompt(prompt.to_owned()),
     }
 }
@@ -2825,7 +2997,8 @@ mod tests {
                 "search_text",
                 "apply_patch",
                 "exec_command",
-                "write_stdin"
+                "write_stdin",
+                "self_modify"
             ]
         );
     }
@@ -2852,7 +3025,8 @@ mod tests {
                 "list_files",
                 "edit",
                 "exec_command",
-                "write_stdin"
+                "write_stdin",
+                "self_modify"
             ]
         );
     }

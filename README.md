@@ -221,6 +221,33 @@ Anthropic:
 If `model.provider` is omitted, the CLI infers the provider from whichever API key is
 present (`OPENAI_API_KEY` → `openai`, `ANTHROPIC_API_KEY` → `anthropic`).
 
+## Self-update CLI
+
+The CLI includes a traceable self-update flow for planning, verifying, and running
+code changes from either a feature request or runtime/history signals. It can build a
+goal-driven proposal, run baseline-vs-candidate verification, optionally include the
+SWE smoke gate, write a changelog, and roll back or commit according to explicit
+flags.
+
+```bash
+cargo run -p sapience-cli -- --self-update-plan --json "improve flaky tool handling"
+cargo run -p sapience-cli -- --self-update-idle-check --self-update-idle-seconds 120 "tool failed in sandbox"
+cargo run -p sapience-cli -- --self-update-run --self-update-candidate-command "just ci" --self-update-include-swe-smoke --self-update-rollback-on-reject "validate current self-update gates"
+```
+
+- `--self-update-plan "<request>"` builds a proposal from a feature request.
+- `--self-update-from-history --self-update-execute-verification "<history>"` turns
+  history into a proposal and runs verification without a full candidate cycle.
+- `--self-update-run --self-update-candidate-command "<cmd>" ... "<request>"` runs a
+  full candidate cycle, with optional `--self-update-rollback-on-reject`,
+  `--self-update-commit-on-accept`, `--self-update-changelog`, and
+  `--self-update-include-swe-smoke`.
+- In interactive mode, `/self-update` triggers the same proposal flow, and idle
+  history checks can propose or run updates after `--self-update-idle-*` thresholds.
+- Candidate commands are executed through the same sandbox-aware command plan used by
+  Sapience tools. `--self-update-commit-on-accept` is opt-in; without it, accepted
+  updates write the configured changelog but do not create a git commit.
+
 ## Project quality gates
 
 - Formatting is enforced with `cargo fmt`

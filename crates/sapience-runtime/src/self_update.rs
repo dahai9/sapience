@@ -2,13 +2,15 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::history_analyzer::analyze_history_text;
 
 const DEFAULT_SWE_SMOKE_COMMAND: &str = "just swe-smoke";
 const DEFAULT_CHANGELOG_PATH: &str = "docs/self-update-changelog.md";
@@ -346,6 +348,8 @@ pub struct SelfUpdateExecutionReport {
     pub candidate_results: Vec<CommandExecutionResult>,
     /// Optional SWE smoke result.
     pub swe_smoke_result: Option<CommandExecutionResult>,
+    /// Structured benchmark scores parsed from command output.
+    pub scorecard: VerificationScorecard,
     /// Baseline-vs-candidate comparison.
     pub comparison: VerificationComparison,
     /// Rollback commands that were only previewed, not executed.
@@ -585,6 +589,43 @@ pub struct VerificationComparison {
     pub candidate_score: Option<f64>,
 }
 
+/// Verification phase that produced a benchmark score.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum BenchmarkPhase {
+    /// Score came from baseline verification before candidate updates.
+    Baseline,
+    /// Score came from candidate verification after candidate updates.
+    Candidate,
+    /// Score came from the optional SWE smoke gate.
+    SweSmoke,
+}
+
+/// One parsed benchmark score from a verification command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkScore {
+    /// Normalized benchmark name used for baseline/candidate matching.
+    pub name: String,
+    /// Verification phase that produced this score.
+    pub phase: BenchmarkPhase,
+    /// Original command label.
+    pub label: String,
+    /// Original command text.
+    pub cmd: String,
+    /// Parsed numeric score.
+    pub score: f64,
+}
+
+/// Structured scorecard for A/B benchmark comparison.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VerificationScorecard {
+    /// Scores parsed from baseline verification commands.
+    pub baseline_scores: Vec<BenchmarkScore>,
+    /// Scores parsed from candidate verification commands.
+    pub candidate_scores: Vec<BenchmarkScore>,
+    /// Score parsed from the optional SWE smoke command.
+    pub swe_smoke_score: Option<BenchmarkScore>,
+}
+
 /// Builds self-update proposals without executing repository mutations itself.
 #[derive(Clone, Debug)]
 pub struct SelfUpdatePlanner {
@@ -635,6 +676,7 @@ impl SelfUpdateRunner {
     }
 
     /// Runs one self-update cycle for an already-adapted proposal.
+    #[allow(clippy::too_many_lines)]
     pub fn run_proposal(
         &self,
         mut proposal: UpdateProposal,
@@ -687,7 +729,14 @@ impl SelfUpdateRunner {
         let mut accepted_commit = None;
 
         let status = if verification_report.comparison.accepted {
-            let changelog = render_execution_changelog(&proposal, &verification_report);
+            let git_trace_preview = SelfUpdateGitTrace {
+                baseline_ref: baseline_ref.clone(),
+                final_ref: baseline_ref.clone(),
+                accepted_commit: None,
+                changelog_path: None,
+            };
+            let changelog =
+                render_execution_changelog(&proposal, &verification_report, &git_trace_preview);
             let written_path = self.write_changelog(&options.changelog_path, &changelog)?;
             changelog_path = Some(relative_or_display(
                 &written_path,
@@ -1011,6 +1060,11 @@ impl SelfUpdateExecutor {
 
         Ok(SelfUpdateExecutionReport {
             proposal_id: proposal.id.clone(),
+            scorecard: build_scorecard(
+                &baseline_results,
+                &candidate_results,
+                swe_smoke_result.as_ref(),
+            ),
             baseline_results,
             candidate_results,
             swe_smoke_result,
@@ -1552,6 +1606,7 @@ pub fn render_changelog(
 pub fn render_execution_changelog(
     proposal: &UpdateProposal,
     report: &SelfUpdateExecutionReport,
+    git_trace: &SelfUpdateGitTrace,
 ) -> String {
     let mut changelog = render_changelog(proposal, Some(&report.comparison));
     changelog.push_str("\n## Execution Report\n\n");
@@ -1570,6 +1625,7 @@ pub fn render_execution_changelog(
             std::slice::from_ref(result),
         );
     }
+    render_scorecard_section(&mut changelog, &report.scorecard);
     if !report.rollback_preview.is_empty() {
         changelog.push_str("\n## Rollback Preview\n\n");
         changelog.push_str("Rollback commands were not executed automatically.\n\n");
@@ -1578,7 +1634,68 @@ pub fn render_execution_changelog(
                 .expect("writing to String should not fail");
         }
     }
+    changelog.push_str("\n## Git Trace\n\n");
+    writeln!(
+        changelog,
+        "- Baseline ref: `{}`",
+        short_hash(&git_trace.baseline_ref)
+    )
+    .expect("writing to String should not fail");
+    writeln!(
+        changelog,
+        "- Final ref: `{}`",
+        short_hash(&git_trace.final_ref)
+    )
+    .expect("writing to String should not fail");
+    if let Some(accepted) = &git_trace.accepted_commit {
+        writeln!(changelog, "- Accepted commit: `{}`", short_hash(accepted))
+            .expect("writing to String should not fail");
+    }
+    if let Some(path) = &git_trace.changelog_path {
+        writeln!(changelog, "- Changelog path: `{path}`")
+            .expect("writing to String should not fail");
+    }
     changelog
+}
+
+fn render_scorecard_section(changelog: &mut String, scorecard: &VerificationScorecard) {
+    changelog.push_str("\n## Benchmark Scorecard\n\n");
+    if scorecard.baseline_scores.is_empty()
+        && scorecard.candidate_scores.is_empty()
+        && scorecard.swe_smoke_score.is_none()
+    {
+        changelog.push_str("- No numeric benchmark scores were reported.\n");
+        return;
+    }
+
+    for score in &scorecard.baseline_scores {
+        writeln!(
+            changelog,
+            "- baseline {}: score={} (`{}`)",
+            score.name, score.score, score.cmd
+        )
+        .expect("writing to String should not fail");
+    }
+    for score in &scorecard.candidate_scores {
+        writeln!(
+            changelog,
+            "- candidate {}: score={} (`{}`)",
+            score.name, score.score, score.cmd
+        )
+        .expect("writing to String should not fail");
+    }
+    if let Some(score) = &scorecard.swe_smoke_score {
+        writeln!(
+            changelog,
+            "- swe smoke {}: score={} (`{}`)",
+            score.name, score.score, score.cmd
+        )
+        .expect("writing to String should not fail");
+    }
+}
+
+fn short_hash(hash: &str) -> &str {
+    if hash.len() > 12 { &hash[..12] } else { hash }
 }
 
 fn render_command_result_section(
@@ -1643,6 +1760,55 @@ fn aggregate_execution_results(
     }
 }
 
+fn build_scorecard(
+    baseline_results: &[CommandExecutionResult],
+    candidate_results: &[CommandExecutionResult],
+    swe_smoke_result: Option<&CommandExecutionResult>,
+) -> VerificationScorecard {
+    VerificationScorecard {
+        baseline_scores: collect_benchmark_scores(BenchmarkPhase::Baseline, baseline_results),
+        candidate_scores: collect_benchmark_scores(BenchmarkPhase::Candidate, candidate_results),
+        swe_smoke_score: swe_smoke_result
+            .and_then(|result| benchmark_score_from_result(BenchmarkPhase::SweSmoke, result)),
+    }
+}
+
+fn collect_benchmark_scores(
+    phase: BenchmarkPhase,
+    results: &[CommandExecutionResult],
+) -> Vec<BenchmarkScore> {
+    results
+        .iter()
+        .filter_map(|result| benchmark_score_from_result(phase, result))
+        .collect()
+}
+
+fn benchmark_score_from_result(
+    phase: BenchmarkPhase,
+    result: &CommandExecutionResult,
+) -> Option<BenchmarkScore> {
+    Some(BenchmarkScore {
+        name: benchmark_name(&result.label),
+        phase,
+        label: result.label.clone(),
+        cmd: result.cmd.clone(),
+        score: result.score?,
+    })
+}
+
+fn benchmark_name(label: &str) -> String {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("swe") {
+        "swe".to_owned()
+    } else {
+        lower
+            .split_whitespace()
+            .filter(|token| !matches!(*token, "baseline" | "candidate" | "score" | "benchmark"))
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+}
+
 fn merge_execution_reports(
     proposal: &UpdateProposal,
     baseline_report: SelfUpdateExecutionReport,
@@ -1675,6 +1841,11 @@ fn merge_execution_reports(
 
     SelfUpdateExecutionReport {
         proposal_id: proposal.id.clone(),
+        scorecard: build_scorecard(
+            &baseline_report.baseline_results,
+            &candidate_report.candidate_results,
+            candidate_report.swe_smoke_result.as_ref(),
+        ),
         baseline_results: baseline_report.baseline_results,
         candidate_results: candidate_report.candidate_results,
         swe_smoke_result: candidate_report.swe_smoke_result,
@@ -1996,6 +2167,227 @@ fn sentence_slug(text: &str) -> String {
         .join("-")
 }
 
+// ============================================================================
+// SelfUpdateOrchestrator: ties together signal analysis, proposal, execution
+// ============================================================================
+
+/// Status of an orchestrated self-update cycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SelfUpdateOrchestratorStatus {
+    /// No actionable signals found in the input.
+    NoSignals,
+    /// Proposal generated but not executed (analysis-only mode).
+    ProposedOnly,
+    /// Full evolution cycle completed and accepted.
+    Accepted,
+    /// Full evolution cycle completed but candidate was rejected.
+    Rejected,
+    /// Evolution cycle failed with an error.
+    Failed,
+}
+
+/// Options for a full orchestration cycle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SelfUpdateOrchestratorOptions {
+    /// Whether to include SWE smoke benchmark in verification.
+    pub run_swe_smoke: bool,
+    /// Whether to git-commit accepted changes.
+    pub commit_on_accept: bool,
+    /// Whether to git-rollback rejected changes.
+    pub rollback_on_reject: bool,
+    /// Workspace-relative changelog path.
+    pub changelog_path: PathBuf,
+    /// Maximum number of candidate attempts before giving up.
+    pub max_candidate_attempts: usize,
+}
+
+impl Default for SelfUpdateOrchestratorOptions {
+    fn default() -> Self {
+        Self {
+            run_swe_smoke: false,
+            commit_on_accept: true,
+            rollback_on_reject: true,
+            changelog_path: PathBuf::from(DEFAULT_CHANGELOG_PATH),
+            max_candidate_attempts: 1,
+        }
+    }
+}
+
+/// Analysis result from the orchestrator's signal-mine + propose phase.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SelfUpdateOrchestratorAnalysis {
+    /// Runtime signals extracted from the input.
+    pub signals: Vec<RuntimeSignal>,
+    /// Generated update proposal, if signals were actionable.
+    pub proposal: Option<UpdateProposal>,
+    /// Goal plan derived from signals, if available.
+    pub goal_plan: Option<GoalPlan>,
+    /// Reasons why no proposal was generated (when applicable).
+    pub skipped_reasons: Vec<String>,
+}
+
+/// Full report from an orchestrated self-update cycle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelfUpdateOrchestratorReport {
+    /// Analysis phase results.
+    pub analysis: SelfUpdateOrchestratorAnalysis,
+    /// Full run report from the `SelfUpdateRunner`, if a cycle was executed.
+    pub run_report: Option<SelfUpdateRunReport>,
+    /// Final orchestrator status.
+    pub status: SelfUpdateOrchestratorStatus,
+    /// Human-readable summary.
+    pub summary: String,
+}
+
+/// Orchestrates the full self-evolution pipeline:
+/// signal mining -> goal adaptation -> proposal generation -> verification -> commit/rollback.
+pub struct SelfUpdateOrchestrator {
+    workspace: PathBuf,
+}
+
+impl SelfUpdateOrchestrator {
+    /// Creates an orchestrator for the given workspace.
+    pub fn for_workspace(workspace: &Path) -> Result<Self> {
+        if !workspace.is_dir() {
+            bail!(
+                "orchestrator workspace does not exist: {}",
+                workspace.display()
+            );
+        }
+        Ok(Self {
+            workspace: workspace.to_path_buf(),
+        })
+    }
+
+    /// Analyze history text for signals and generate a proposal without mutating the workspace.
+    pub fn analyze(&self, history_text: &str) -> Result<SelfUpdateOrchestratorAnalysis> {
+        let signals = analyze_history_text(history_text);
+        if signals.is_empty() {
+            return Ok(SelfUpdateOrchestratorAnalysis {
+                signals,
+                proposal: None,
+                goal_plan: None,
+                skipped_reasons: vec!["no actionable signals found in history".to_owned()],
+            });
+        }
+
+        let planner = SelfUpdatePlanner::for_workspace(&self.workspace);
+        let proposal = planner.propose_from_signals(&signals);
+        let goal_plan = Some(proposal.goal_plan.clone());
+
+        Ok(SelfUpdateOrchestratorAnalysis {
+            signals,
+            proposal: Some(proposal),
+            goal_plan,
+            skipped_reasons: Vec::new(),
+        })
+    }
+
+    /// Run the full evolution cycle from conversation history text.
+    pub fn evolve_from_history(
+        &self,
+        history_text: &str,
+        options: SelfUpdateOrchestratorOptions,
+    ) -> Result<SelfUpdateOrchestratorReport> {
+        let analysis = self.analyze(history_text)?;
+        if analysis.proposal.is_none() {
+            return Ok(SelfUpdateOrchestratorReport {
+                analysis,
+                run_report: None,
+                status: SelfUpdateOrchestratorStatus::NoSignals,
+                summary: "no actionable signals found; no evolution attempted".to_owned(),
+            });
+        }
+
+        self.run_evolution(analysis, options)
+    }
+
+    /// Run the full evolution cycle from a user feature request.
+    pub fn evolve_from_request(
+        &self,
+        request: FeatureRequest,
+        options: SelfUpdateOrchestratorOptions,
+    ) -> Result<SelfUpdateOrchestratorReport> {
+        let planner = SelfUpdatePlanner::for_workspace(&self.workspace);
+        let proposal = planner.propose_feature(request);
+        let goal_plan = Some(proposal.goal_plan.clone());
+        let analysis = SelfUpdateOrchestratorAnalysis {
+            signals: Vec::new(),
+            proposal: Some(proposal),
+            goal_plan,
+            skipped_reasons: Vec::new(),
+        };
+
+        self.run_evolution(analysis, options)
+    }
+
+    fn run_evolution(
+        &self,
+        analysis: SelfUpdateOrchestratorAnalysis,
+        options: SelfUpdateOrchestratorOptions,
+    ) -> Result<SelfUpdateOrchestratorReport> {
+        let proposal = analysis
+            .proposal
+            .as_ref()
+            .expect("proposal must exist for run_evolution");
+
+        let runner = SelfUpdateRunner::for_workspace(&self.workspace)?;
+        let run_options = SelfUpdateRunOptions {
+            verification: SelfUpdateExecutionOptions {
+                run_swe_smoke: options.run_swe_smoke,
+                ..SelfUpdateExecutionOptions::default()
+            },
+            rollback_policy: if options.rollback_on_reject {
+                SelfUpdateRollbackPolicy::Execute
+            } else {
+                SelfUpdateRollbackPolicy::PreviewOnly
+            },
+            commit_policy: if options.commit_on_accept {
+                SelfUpdateCommitPolicy::Commit
+            } else {
+                SelfUpdateCommitPolicy::NoCommit
+            },
+            changelog_path: options.changelog_path,
+            commit_message: format!("self-update: {}", proposal.title),
+            ..SelfUpdateRunOptions::default()
+        };
+
+        let signal_summary = analysis
+            .signals
+            .iter()
+            .map(|s| s.summary.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        let run_report = runner.run(
+            SelfUpdateRunSource::History(format!(
+                "orchestrated evolution from signals: {signal_summary}"
+            )),
+            run_options,
+        )?;
+
+        let status = match run_report.status {
+            SelfUpdateRunStatus::Accepted => SelfUpdateOrchestratorStatus::Accepted,
+            SelfUpdateRunStatus::RejectedPreviewRollback
+            | SelfUpdateRunStatus::RejectedRolledBack => SelfUpdateOrchestratorStatus::Rejected,
+        };
+
+        let summary = format!(
+            "evolution cycle: {} | signals: {} | status: {:?} | {}",
+            proposal.title,
+            analysis.signals.len(),
+            status,
+            run_report.summary
+        );
+
+        Ok(SelfUpdateOrchestratorReport {
+            analysis,
+            run_report: Some(run_report),
+            status,
+            summary,
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2006,10 +2398,10 @@ mod tests {
         CommandPlan, FeatureRequest, GoalPriority, IdleSelfUpdateMode, IdleSelfUpdatePolicy,
         IdleSelfUpdateScheduler, IdleSelfUpdateSkipReason, IdleSelfUpdateSource,
         IdleSelfUpdateTick, IdleSelfUpdateTickStatus, RuntimeSignal, RuntimeSignalKind,
-        SelfUpdateCommitPolicy, SelfUpdateExecutionOptions, SelfUpdateExecutor, SelfUpdatePlanner,
-        SelfUpdateRollbackPolicy, SelfUpdateRunOptions, SelfUpdateRunSource, SelfUpdateRunStatus,
-        SelfUpdateRunner, SignalSeverity, VerificationPipeline, VerificationRunResult,
-        compare_verification, render_changelog, render_execution_changelog,
+        SelfUpdateCommitPolicy, SelfUpdateExecutionOptions, SelfUpdateExecutor, SelfUpdateGitTrace,
+        SelfUpdatePlanner, SelfUpdateRollbackPolicy, SelfUpdateRunOptions, SelfUpdateRunSource,
+        SelfUpdateRunStatus, SelfUpdateRunner, SignalSeverity, VerificationPipeline,
+        VerificationRunResult, compare_verification, render_changelog, render_execution_changelog,
     };
     use tempfile::tempdir;
 
@@ -2270,7 +2662,13 @@ mod tests {
             .execute_verification(&proposal, SelfUpdateExecutionOptions::default())
             .expect("verification should execute");
 
-        let changelog = render_execution_changelog(&proposal, &report);
+        let dummy_git_trace = SelfUpdateGitTrace {
+            baseline_ref: "abc123def456".to_owned(),
+            final_ref: "abc123def456".to_owned(),
+            accepted_commit: None,
+            changelog_path: None,
+        };
+        let changelog = render_execution_changelog(&proposal, &report, &dummy_git_trace);
 
         assert!(changelog.contains("Execution Report"));
         assert!(changelog.contains("baseline score: success=true"));
@@ -2337,13 +2735,140 @@ mod tests {
         assert_eq!(report.git_trace.final_ref, report.git_trace.baseline_ref);
         assert_eq!(report.git_trace.accepted_commit, None);
         assert_eq!(
+            report
+                .verification_report
+                .scorecard
+                .baseline_scores
+                .first()
+                .map(|score| score.score),
+            Some(1.0)
+        );
+        assert_eq!(
+            report
+                .verification_report
+                .scorecard
+                .candidate_scores
+                .first()
+                .map(|score| score.score),
+            Some(2.0)
+        );
+        assert_eq!(
             report.git_trace.changelog_path.as_deref(),
             Some("docs/accepted.md")
         );
         let changelog = fs::read_to_string(tempdir.path().join("docs/accepted.md"))
             .expect("changelog should be written");
         assert!(changelog.contains("Execution Report"));
+        assert!(changelog.contains("Benchmark Scorecard"));
+        assert!(changelog.contains("baseline"));
+        assert!(changelog.contains("candidate"));
         assert!(changelog.contains("candidate score: success=true"));
+    }
+
+    #[test]
+    fn runner_rejects_score_regression_and_records_scorecard() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        setup_self_update_repo(tempdir.path());
+
+        let report = SelfUpdateRunner::for_workspace(tempdir.path())
+            .expect("runner should be created")
+            .run(
+                SelfUpdateRunSource::FeatureRequest(FeatureRequest::new("reject lower score")),
+                SelfUpdateRunOptions {
+                    candidate_commands: vec![super::CandidateUpdateCommand::new(
+                        CommandPlan::exec("apply rejected change", "sh apply_reject.sh", 30_000),
+                    )],
+                    verification_override: Some(test_score_pipeline(
+                        tempdir.path(),
+                        10.0,
+                        9.0,
+                        9.0,
+                    )),
+                    rollback_policy: SelfUpdateRollbackPolicy::Execute,
+                    changelog_path: "docs/rejected.md".into(),
+                    ..SelfUpdateRunOptions::default()
+                },
+            )
+            .expect("score regression should produce a report");
+
+        assert_eq!(report.status, SelfUpdateRunStatus::RejectedRolledBack);
+        assert!(!report.verification_report.comparison.accepted);
+        assert!(
+            report
+                .verification_report
+                .comparison
+                .reason
+                .contains("regressed")
+        );
+        assert_eq!(
+            report.verification_report.comparison.baseline_score,
+            Some(10.0)
+        );
+        assert_eq!(
+            report.verification_report.comparison.candidate_score,
+            Some(9.0)
+        );
+        assert_eq!(
+            report
+                .verification_report
+                .scorecard
+                .baseline_scores
+                .first()
+                .map(|score| score.score),
+            Some(10.0)
+        );
+        assert_eq!(
+            report
+                .verification_report
+                .scorecard
+                .candidate_scores
+                .first()
+                .map(|score| score.score),
+            Some(9.0)
+        );
+        assert_eq!(report.git_trace.final_ref, report.git_trace.baseline_ref);
+        assert!(!tempdir.path().join("docs/rejected.md").exists());
+    }
+
+    #[test]
+    fn runner_records_swe_smoke_score_when_gate_is_enabled() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        setup_self_update_repo(tempdir.path());
+
+        let report = SelfUpdateRunner::for_workspace(tempdir.path())
+            .expect("runner should be created")
+            .run(
+                SelfUpdateRunSource::FeatureRequest(FeatureRequest::new("record swe score")),
+                SelfUpdateRunOptions {
+                    candidate_commands: vec![super::CandidateUpdateCommand::new(
+                        CommandPlan::exec("apply accepted change", "sh apply_accept.sh", 30_000),
+                    )],
+                    verification_override: Some(test_score_pipeline(tempdir.path(), 1.0, 2.0, 3.0)),
+                    verification: SelfUpdateExecutionOptions {
+                        run_swe_smoke: true,
+                        ..SelfUpdateExecutionOptions::default()
+                    },
+                    changelog_path: "docs/swe-score.md".into(),
+                    ..SelfUpdateRunOptions::default()
+                },
+            )
+            .expect("accepted self-update should run");
+
+        assert_eq!(report.status, SelfUpdateRunStatus::Accepted);
+        assert_eq!(
+            report
+                .verification_report
+                .scorecard
+                .swe_smoke_score
+                .as_ref()
+                .map(|score| score.score),
+            Some(3.0)
+        );
+        let changelog = fs::read_to_string(tempdir.path().join("docs/swe-score.md"))
+            .expect("changelog should be written");
+        assert!(changelog.contains("SWE Smoke Result"));
+        assert!(changelog.contains("swe smoke"));
+        assert!(changelog.contains("score=3"));
     }
 
     #[test]
@@ -2744,6 +3269,44 @@ mod tests {
                 30_000,
             ),
             acceptance_rule: "test pipeline".to_owned(),
+        }
+    }
+
+    fn test_score_pipeline(
+        path: &Path,
+        baseline_score: f64,
+        candidate_score: f64,
+        swe_score: f64,
+    ) -> VerificationPipeline {
+        write_script(
+            path.join("baseline_score.sh"),
+            &format!("printf 'score={baseline_score}\\n'\n"),
+        );
+        write_script(
+            path.join("candidate_score.sh"),
+            &format!("printf 'score={candidate_score}\\n'\n"),
+        );
+        write_script(
+            path.join("swe_score.sh"),
+            &format!("printf 'score={swe_score}\\n'\n"),
+        );
+        VerificationPipeline {
+            baseline_commands: vec![CommandPlan::exec(
+                "baseline SWE score",
+                "sh baseline_score.sh",
+                30_000,
+            )],
+            candidate_commands: vec![CommandPlan::exec(
+                "candidate SWE score",
+                "sh candidate_score.sh",
+                30_000,
+            )],
+            swe_smoke_command: CommandPlan::exec(
+                "candidate SWE smoke benchmark",
+                "sh swe_score.sh",
+                30_000,
+            ),
+            acceptance_rule: "test score pipeline".to_owned(),
         }
     }
 
