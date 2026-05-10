@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 
+pub(crate) const MAX_OUTPUT_BYTES: usize = 20_000;
+
 pub use codex::{
     ApplyPatchTool, ListFilesTool, ReadFileTool, SearchTextTool, register_codex_edit_tools,
     register_codex_read_tools,

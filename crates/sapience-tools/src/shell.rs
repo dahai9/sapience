@@ -8,11 +8,10 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::shared::{relative_display_path, resolve_workspace_path, workspace_root};
-use crate::{Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec};
+use crate::{MAX_OUTPUT_BYTES, Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
-const MAX_OUTPUT_BYTES: usize = 20_000;
 
 /// Executes a non-interactive shell command inside the workspace.
 #[derive(Debug, Default)]
@@ -96,8 +95,16 @@ impl Tool for WriteStdinTool {
 
         let yield_ms = input.yield_time_ms.unwrap_or(2_000).min(60_000);
 
-        ctx.process_store()?
-            .write_input(&input.session_id, &input.input)?;
+        let write_ctx = ctx.clone();
+        let write_session_id = input.session_id.clone();
+        let write_input = input.input.clone();
+        tokio::task::spawn_blocking(move || {
+            write_ctx
+                .process_store()?
+                .write_input(&write_session_id, &write_input)
+        })
+        .await
+        .map_err(|error| anyhow!("write_stdin blocking task failed: {error}"))??;
 
         tokio::time::sleep(Duration::from_millis(yield_ms)).await;
 

@@ -88,7 +88,7 @@ fn build_runtime(
         tool_registry,
         workspace_root,
         RuntimeOptions {
-            base_instruction: Some(base_instruction),
+            base_instruction,
             request_log_path,
             max_model_iterations: max_model_iterations.or(config.runtime.max_model_iterations),
         },

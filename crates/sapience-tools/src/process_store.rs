@@ -6,12 +6,12 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use portable_pty::{ChildKiller, CommandBuilder, PtySize, native_pty_system};
 
+use crate::MAX_OUTPUT_BYTES;
+
 const MAX_PROCESSES: usize = 64;
 const BUFFER_CAP: usize = 1_048_576; // 1 MB internal buffer
 const HALF_CAP: usize = BUFFER_CAP / 2;
 const READ_CHUNK: usize = 8192;
-/// Max bytes returned per read (head+tail). ~3000 tokens each at ~3 bytes/token.
-const MAX_RETURN_BYTES: usize = 20_000;
 
 /// A capped output buffer that preserves head and tail when full.
 #[derive(Debug)]
@@ -60,16 +60,16 @@ impl HeadTailBuffer {
             return (Vec::new(), false);
         }
         let tail = &full[offset..];
-        if tail.len() <= MAX_RETURN_BYTES {
+        if tail.len() <= MAX_OUTPUT_BYTES {
             let truncated = self.total_bytes > BUFFER_CAP;
             (tail.to_vec(), truncated)
         } else {
             // Keep head and tail of the new bytes, drop the middle.
-            let head_budget = MAX_RETURN_BYTES / 2;
-            let tail_budget = MAX_RETURN_BYTES - head_budget;
+            let head_budget = MAX_OUTPUT_BYTES / 2;
+            let tail_budget = MAX_OUTPUT_BYTES - head_budget;
             let head_end = floor_char_boundary_bytes(tail, head_budget);
             let tail_start = ceil_char_boundary_bytes(tail, tail.len().saturating_sub(tail_budget));
-            let mut out = Vec::with_capacity(MAX_RETURN_BYTES + 64);
+            let mut out = Vec::with_capacity(MAX_OUTPUT_BYTES + 64);
             out.extend_from_slice(&tail[..head_end]);
             let omitted = tail_start.saturating_sub(head_end);
             out.extend_from_slice(

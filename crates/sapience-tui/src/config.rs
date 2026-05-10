@@ -107,7 +107,7 @@ pub struct RuntimeFileConfig {
 }
 
 impl RuntimeFileConfig {
-    fn resolve_base_instruction(&self) -> Result<String> {
+    fn resolve_base_instruction(&self) -> Result<Option<String>> {
         let home_dir = env::var_os("HOME")
             .map(PathBuf::from)
             .context("HOME is not set, cannot resolve runtime.base_instruction")?;
@@ -124,8 +124,10 @@ impl RuntimeFileConfig {
         Ok(self.request_log_path_from_config_dir(&config_dir_from(&home_dir)))
     }
 
-    fn base_instruction_from_config_dir(&self, config_dir: &Path) -> Result<String> {
-        let path = self.base_instruction_path_from_config_dir(config_dir);
+    fn base_instruction_from_config_dir(&self, config_dir: &Path) -> Result<Option<String>> {
+        let Some(path) = self.base_instruction_path_from_config_dir(config_dir) else {
+            return Ok(None);
+        };
         let raw = fs::read_to_string(&path).with_context(|| {
             format!("failed to read runtime.base_instruction {}", path.display())
         })?;
@@ -133,19 +135,17 @@ impl RuntimeFileConfig {
         if trimmed.is_empty() {
             anyhow::bail!("runtime.base_instruction must point to a non-empty file");
         }
-        Ok(trimmed.to_owned())
+        Ok(Some(trimmed.to_owned()))
     }
 
-    fn base_instruction_path_from_config_dir(&self, config_dir: &Path) -> PathBuf {
-        let path = self
-            .base_instruction
-            .clone()
-            .unwrap_or_else(default_base_instruction_path);
-        if path.is_absolute() {
-            path
-        } else {
-            config_dir.join(path)
-        }
+    fn base_instruction_path_from_config_dir(&self, config_dir: &Path) -> Option<PathBuf> {
+        self.base_instruction.clone().map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                config_dir.join(path)
+            }
+        })
     }
 
     fn request_log_path_from_config_dir(&self, config_dir: &Path) -> Option<PathBuf> {
@@ -346,10 +346,6 @@ fn default_request_log_path() -> PathBuf {
     PathBuf::from("requests.jsonl")
 }
 
-fn default_base_instruction_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sapience-runtime/prompt/prompt5.5.md")
-}
-
 fn config_dir_from(home_dir: &Path) -> PathBuf {
     home_dir.join(CONFIG_DIR_NAME)
 }
@@ -383,7 +379,7 @@ pub fn build_runtime(
         tool_registry,
         workspace_root,
         RuntimeOptions {
-            base_instruction: Some(base_instruction),
+            base_instruction,
             request_log_path,
             max_model_iterations: max_model_iterations.or(config.runtime.max_model_iterations),
         },

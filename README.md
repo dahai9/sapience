@@ -189,8 +189,9 @@ requires a working `~/.minicodex/config.toml` model configuration and network
 access to the configured provider.
 
 `runtime.base_instruction` points to the Markdown file used as the base system prompt.
-If omitted, the CLI defaults to `crates/sapience-runtime/prompt/prompt5.5.md`.
-Relative paths are resolved under `~/.minicodex`; absolute paths are used as-is.
+If omitted, the runtime uses the default prompt compiled from
+`crates/sapience-runtime/prompt/prompt5.5.md`. Relative paths are resolved under
+`~/.minicodex`; absolute paths are used as-is.
 
 `runtime.max_model_iterations` bounds the number of model requests inside one turn.
 It defaults to 128. Raise it for SWE-bench-style repair runs that need many inspect,

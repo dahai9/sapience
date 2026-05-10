@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
 
     let mut terminal = init_terminal()?;
     install_panic_hook();
-    let result = run_tui(&mut terminal, args);
+    let result = run_tui(&mut terminal, args).await;
     restore_terminal(&mut terminal)?;
     result
 }
@@ -123,7 +123,7 @@ async fn run_single_turn(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn run_tui(terminal: &mut Tui, args: Args) -> Result<()> {
+async fn run_tui(terminal: &mut Tui, args: Args) -> Result<()> {
     let workspace_root = resolve_workspace_root(args.workspace)?;
     let runtime = config::build_runtime(workspace_root, args.max_model_iterations)?;
     let session = runtime.start_session(SessionId("tui-session".to_owned()));
@@ -131,21 +131,19 @@ fn run_tui(terminal: &mut Tui, args: Args) -> Result<()> {
     let (event_tx, mut event_rx) = mpsc::channel::<TuiEvent>(64);
     let app_tx = event_tx.clone();
 
-    // Spawn a task to poll crossterm events and forward them.
+    // Keep blocking terminal input off the async runtime workers.
     let input_tx = event_tx.clone();
-    let tick_tx = event_tx;
-    tokio::spawn(async move {
+    tokio::task::spawn_blocking(move || {
         loop {
-            if crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+            if matches!(crossterm::event::poll(Duration::from_millis(100)), Ok(true))
                 && let Ok(ev) = crossterm::event::read()
-                && input_tx.send(TuiEvent::Input(ev)).await.is_err()
+                && input_tx.blocking_send(TuiEvent::Input(ev)).is_err()
             {
                 break;
             }
-            if tick_tx.send(TuiEvent::Tick).await.is_err() {
+            if input_tx.blocking_send(TuiEvent::Tick).is_err() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
 
@@ -153,46 +151,28 @@ fn run_tui(terminal: &mut Tui, args: Args) -> Result<()> {
     let mut active_forwarder: Option<TurnForwarder> = None;
     let mut next_forwarder_id = 1u64;
 
-    loop {
-        // Drain all available events.
+    terminal.draw(|frame| render::draw(frame, &app))?;
+
+    while let Some(tui_event) = event_rx.recv().await {
+        if handle_tui_event(
+            &mut app,
+            tui_event,
+            &session,
+            &mut active_forwarder,
+            &mut next_forwarder_id,
+        )? {
+            return Ok(());
+        }
+
         while let Ok(tui_event) = event_rx.try_recv() {
-            match tui_event {
-                TuiEvent::Input(ev) => {
-                    if handle_input(
-                        &mut app,
-                        &ev,
-                        &session,
-                        &mut active_forwarder,
-                        &mut next_forwarder_id,
-                    )? {
-                        return Ok(());
-                    }
-                }
-                TuiEvent::TurnEvent {
-                    forwarder_id,
-                    event,
-                } => {
-                    if active_forwarder
-                        .as_ref()
-                        .is_some_and(|forwarder| forwarder.id() == forwarder_id)
-                    {
-                        app.handle_turn_event(event);
-                    }
-                }
-                TuiEvent::Tick => {
-                    app.tick();
-                }
-                TuiEvent::TurnStreamClosed { forwarder_id } => {
-                    if active_forwarder
-                        .as_ref()
-                        .is_some_and(|forwarder| forwarder.id() == forwarder_id)
-                    {
-                        active_forwarder = None;
-                        if matches!(app.state, AppState::Busy) {
-                            app.state = AppState::Idle;
-                        }
-                    }
-                }
+            if handle_tui_event(
+                &mut app,
+                tui_event,
+                &session,
+                &mut active_forwarder,
+                &mut next_forwarder_id,
+            )? {
+                return Ok(());
             }
         }
 
@@ -202,6 +182,51 @@ fn run_tui(terminal: &mut Tui, args: Args) -> Result<()> {
             return Ok(());
         }
     }
+
+    Ok(())
+}
+
+fn handle_tui_event(
+    app: &mut App,
+    tui_event: TuiEvent,
+    session: &sapience_runtime::RuntimeSession<Box<dyn sapience_model::ModelClient>>,
+    active_forwarder: &mut Option<TurnForwarder>,
+    next_forwarder_id: &mut u64,
+) -> Result<bool> {
+    match tui_event {
+        TuiEvent::Input(ev) => {
+            if handle_input(app, &ev, session, active_forwarder, next_forwarder_id)? {
+                return Ok(true);
+            }
+        }
+        TuiEvent::TurnEvent {
+            forwarder_id,
+            event,
+        } => {
+            if active_forwarder
+                .as_ref()
+                .is_some_and(|forwarder| forwarder.id() == forwarder_id)
+            {
+                app.handle_turn_event(event);
+            }
+        }
+        TuiEvent::Tick => {
+            app.tick();
+        }
+        TuiEvent::TurnStreamClosed { forwarder_id } => {
+            if active_forwarder
+                .as_ref()
+                .is_some_and(|forwarder| forwarder.id() == forwarder_id)
+            {
+                *active_forwarder = None;
+                if matches!(app.state, AppState::Busy) {
+                    app.state = AppState::Idle;
+                }
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 /// Returns `true` if the app should exit.

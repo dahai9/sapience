@@ -99,7 +99,7 @@ pub struct RuntimeFileConfig {
 }
 
 impl RuntimeFileConfig {
-    pub fn resolve_base_instruction(&self) -> Result<String> {
+    pub fn resolve_base_instruction(&self) -> Result<Option<String>> {
         let home_dir = env::var_os("HOME")
             .map(PathBuf::from)
             .context("HOME is not set, cannot resolve runtime.base_instruction")?;
@@ -117,8 +117,10 @@ impl RuntimeFileConfig {
         Ok(self.request_log_path_from_config_dir(&config_dir_from(&home_dir)))
     }
 
-    fn base_instruction_from_config_dir(&self, config_dir: &Path) -> Result<String> {
-        let path = self.base_instruction_path_from_config_dir(config_dir);
+    fn base_instruction_from_config_dir(&self, config_dir: &Path) -> Result<Option<String>> {
+        let Some(path) = self.base_instruction_path_from_config_dir(config_dir) else {
+            return Ok(None);
+        };
         let raw = fs::read_to_string(&path).with_context(|| {
             format!("failed to read runtime.base_instruction {}", path.display())
         })?;
@@ -126,19 +128,17 @@ impl RuntimeFileConfig {
         if trimmed.is_empty() {
             anyhow::bail!("runtime.base_instruction must point to a non-empty file");
         }
-        Ok(trimmed.to_owned())
+        Ok(Some(trimmed.to_owned()))
     }
 
-    fn base_instruction_path_from_config_dir(&self, config_dir: &Path) -> PathBuf {
-        let path = self
-            .base_instruction
-            .clone()
-            .unwrap_or_else(default_base_instruction_path);
-        if path.is_absolute() {
-            path
-        } else {
-            config_dir.join(path)
-        }
+    fn base_instruction_path_from_config_dir(&self, config_dir: &Path) -> Option<PathBuf> {
+        self.base_instruction.clone().map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                config_dir.join(path)
+            }
+        })
     }
 
     fn request_log_path_from_config_dir(&self, config_dir: &Path) -> Option<PathBuf> {
@@ -341,10 +341,6 @@ fn default_anthropic_base_url() -> String {
 
 fn default_request_log_path() -> PathBuf {
     PathBuf::from("requests.jsonl")
-}
-
-fn default_base_instruction_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sapience-runtime/prompt/prompt5.5.md")
 }
 
 fn config_dir_from(home_dir: &Path) -> PathBuf {
@@ -559,15 +555,15 @@ model = "gpt-5.4"
     }
 
     #[test]
-    fn runtime_base_instruction_defaults_to_runtime_prompt() {
+    fn runtime_base_instruction_omits_override_by_default() {
         let config = RuntimeFileConfig::default();
         let config_dir = std::path::Path::new("/home/example/.minicodex");
 
         let instruction = config
             .base_instruction_from_config_dir(config_dir)
-            .expect("default prompt should resolve in this checkout");
+            .expect("default prompt should not need filesystem access");
 
-        assert!(instruction.starts_with("You are Codex, a coding agent based on GPT-5."));
+        assert_eq!(instruction, None);
     }
 
     #[test]
@@ -588,7 +584,7 @@ model = "gpt-5.4"
             .base_instruction_from_config_dir(&config_dir)
             .expect("configured prompt should resolve");
 
-        assert_eq!(instruction, "Configured base instruction.");
+        assert_eq!(instruction.as_deref(), Some("Configured base instruction."));
     }
 
     #[test]
