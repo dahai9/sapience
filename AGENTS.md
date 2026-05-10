@@ -52,11 +52,20 @@ Run tests in layers:
 - Run `just test` when a change touches shared crates or cross-crate behavior.
 - Run `just ci` before opening a PR or merging larger changes.
 
+For self-update work, keep the runtime, CLI, tools, and README in sync. Verify the
+full loop with the smallest relevant crate tests first, then `just ci`; when the
+change affects self-update planning or rollback behavior, also check the changelog
+and scorecard paths in `crates/sapience-runtime/src/self_update.rs`.
+
 Avoid mutating global process environment in tests when you can pass dependencies explicitly. Be patient with Rust builds and test runs; a slow compile is normal and not a reason to interrupt the command.
 
 ## Commit & Pull Request Guidelines
 
 Write concise, imperative commit messages, for example `Add tool registry bootstrap`. Keep each commit atomic and scoped to one logical change. If a task spans distinct change types, split them into separate commits when each piece can stand on its own, for example docs vs. code. PRs should explain the user-visible goal, list verification steps, and note any follow-up work or known gaps.
+
+For self-update changes, include the audit trail in the review: baseline vs. candidate
+verification results, any rollback decision, and the path to the written changelog or
+scorecard artifact.
 
 ## Environment & Configuration Notes
 
