@@ -1,6 +1,7 @@
 //! Runtime orchestration for sapience turns.
 
 mod context;
+pub mod self_update;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

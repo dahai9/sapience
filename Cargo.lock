@@ -1801,6 +1801,7 @@ dependencies = [
  "sapience-model",
  "sapience-protocol",
  "sapience-tools",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
