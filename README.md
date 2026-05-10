@@ -225,9 +225,9 @@ present (`OPENAI_API_KEY` → `openai`, `ANTHROPIC_API_KEY` → `anthropic`).
 
 The CLI includes a traceable self-update flow for planning, verifying, and running
 code changes from either a feature request or runtime/history signals. It can build a
-goal-driven proposal, run baseline-vs-candidate verification, optionally include the
-SWE smoke gate, write a changelog, and roll back or commit according to explicit
-flags.
+goal-driven proposal, run baseline-vs-candidate verification, enforce the SWE smoke
+gate in the update cycle, write a changelog, and roll back or commit according to
+explicit flags.
 
 ```bash
 cargo run -p sapience-cli -- --self-update-plan --json "improve flaky tool handling"
@@ -240,8 +240,10 @@ cargo run -p sapience-cli -- --self-update-run --self-update-candidate-command "
   history into a proposal and runs verification without a full candidate cycle.
 - `--self-update-run --self-update-candidate-command "<cmd>" ... "<request>"` runs a
   full candidate cycle, with optional `--self-update-rollback-on-reject`,
-  `--self-update-commit-on-accept`, `--self-update-changelog`, and
-  `--self-update-include-swe-smoke`.
+  `--self-update-commit-on-accept`, and `--self-update-changelog`. The run path
+  compares the baseline and candidate SWE smoke scores before accepting an update.
+- `--self-update-include-swe-smoke` keeps the smoke result in the report output for
+  verification and idle modes.
 - In interactive mode, `/self-update` triggers the same proposal flow, and idle
   history checks can propose or run updates after `--self-update-idle-*` thresholds.
 - Candidate commands are executed through the same sandbox-aware command plan used by

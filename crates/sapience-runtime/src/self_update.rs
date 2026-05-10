@@ -622,8 +622,10 @@ pub struct VerificationScorecard {
     pub baseline_scores: Vec<BenchmarkScore>,
     /// Scores parsed from candidate verification commands.
     pub candidate_scores: Vec<BenchmarkScore>,
-    /// Score parsed from the optional SWE smoke command.
-    pub swe_smoke_score: Option<BenchmarkScore>,
+    /// Score parsed from the baseline SWE smoke command.
+    pub baseline_swe_smoke_score: Option<BenchmarkScore>,
+    /// Score parsed from the candidate SWE smoke command.
+    pub candidate_swe_smoke_score: Option<BenchmarkScore>,
 }
 
 /// Builds self-update proposals without executing repository mutations itself.
@@ -698,7 +700,7 @@ impl SelfUpdateRunner {
             &proposal,
             SelfUpdateExecutionOptions {
                 verification_scope: VerificationScope::BaselineOnly,
-                run_swe_smoke: false,
+                run_swe_smoke: true,
                 rollback_mode: RollbackMode::Suppress,
             },
         )?;
@@ -707,7 +709,7 @@ impl SelfUpdateRunner {
             &proposal,
             SelfUpdateExecutionOptions {
                 verification_scope: VerificationScope::CandidateOnly,
-                run_swe_smoke: options.verification.run_swe_smoke,
+                run_swe_smoke: true,
                 rollback_mode: options.verification.rollback_mode,
             },
         )?;
@@ -1027,14 +1029,13 @@ impl SelfUpdateExecutor {
         } else {
             Vec::new()
         };
-        let mut candidate_results = if options.verification_scope.runs_candidate() {
+        let candidate_results = if options.verification_scope.runs_candidate() {
             self.run_commands(&proposal.verification.candidate_commands)?
         } else {
             Vec::new()
         };
         let swe_smoke_result = if options.run_swe_smoke {
             let result = self.run_command(&proposal.verification.swe_smoke_command)?;
-            candidate_results.push(result.clone());
             Some(result)
         } else {
             None
@@ -1065,7 +1066,16 @@ impl SelfUpdateExecutor {
             scorecard: build_scorecard(
                 &baseline_results,
                 &candidate_results,
-                swe_smoke_result.as_ref(),
+                if options.verification_scope.runs_baseline() {
+                    swe_smoke_result.as_ref()
+                } else {
+                    None
+                },
+                if options.verification_scope.runs_candidate() {
+                    swe_smoke_result.as_ref()
+                } else {
+                    None
+                },
             ),
             baseline_results,
             candidate_results,
@@ -1664,7 +1674,8 @@ fn render_scorecard_section(changelog: &mut String, scorecard: &VerificationScor
     changelog.push_str("\n## Benchmark Scorecard\n\n");
     if scorecard.baseline_scores.is_empty()
         && scorecard.candidate_scores.is_empty()
-        && scorecard.swe_smoke_score.is_none()
+        && scorecard.baseline_swe_smoke_score.is_none()
+        && scorecard.candidate_swe_smoke_score.is_none()
     {
         changelog.push_str("- No numeric benchmark scores were reported.\n");
         return;
@@ -1686,10 +1697,18 @@ fn render_scorecard_section(changelog: &mut String, scorecard: &VerificationScor
         )
         .expect("writing to String should not fail");
     }
-    if let Some(score) = &scorecard.swe_smoke_score {
+    if let Some(score) = &scorecard.baseline_swe_smoke_score {
         writeln!(
             changelog,
-            "- swe smoke {}: score={} (`{}`)",
+            "- baseline swe smoke {}: score={} (`{}`)",
+            score.name, score.score, score.cmd
+        )
+        .expect("writing to String should not fail");
+    }
+    if let Some(score) = &scorecard.candidate_swe_smoke_score {
+        writeln!(
+            changelog,
+            "- candidate swe smoke {}: score={} (`{}`)",
             score.name, score.score, score.cmd
         )
         .expect("writing to String should not fail");
@@ -1765,13 +1784,16 @@ fn aggregate_execution_results(
 fn build_scorecard(
     baseline_results: &[CommandExecutionResult],
     candidate_results: &[CommandExecutionResult],
-    swe_smoke_result: Option<&CommandExecutionResult>,
+    baseline_swe_smoke_result: Option<&CommandExecutionResult>,
+    candidate_swe_smoke_result: Option<&CommandExecutionResult>,
 ) -> VerificationScorecard {
     VerificationScorecard {
         baseline_scores: collect_benchmark_scores(BenchmarkPhase::Baseline, baseline_results),
         candidate_scores: collect_benchmark_scores(BenchmarkPhase::Candidate, candidate_results),
-        swe_smoke_score: swe_smoke_result
-            .and_then(|result| benchmark_score_from_result(BenchmarkPhase::SweSmoke, result)),
+        baseline_swe_smoke_score: baseline_swe_smoke_result
+            .and_then(|result| benchmark_score_from_result(BenchmarkPhase::Baseline, result)),
+        candidate_swe_smoke_score: candidate_swe_smoke_result
+            .and_then(|result| benchmark_score_from_result(BenchmarkPhase::Candidate, result)),
     }
 }
 
@@ -1796,6 +1818,50 @@ fn benchmark_score_from_result(
         cmd: result.cmd.clone(),
         score: result.score?,
     })
+}
+
+fn compare_swe_smoke_scores(
+    baseline: Option<&BenchmarkScore>,
+    candidate: Option<&BenchmarkScore>,
+) -> VerificationComparison {
+    let Some(baseline) = baseline else {
+        return VerificationComparison {
+            accepted: false,
+            reason: "baseline SWE smoke score was missing".to_owned(),
+            baseline_score: None,
+            candidate_score: candidate.map(|score| score.score),
+        };
+    };
+    let Some(candidate) = candidate else {
+        return VerificationComparison {
+            accepted: false,
+            reason: "candidate SWE smoke score was missing".to_owned(),
+            baseline_score: Some(baseline.score),
+            candidate_score: None,
+        };
+    };
+
+    if candidate.score < baseline.score {
+        VerificationComparison {
+            accepted: false,
+            reason: format!(
+                "candidate SWE smoke score {} regressed below baseline {}",
+                candidate.score, baseline.score
+            ),
+            baseline_score: Some(baseline.score),
+            candidate_score: Some(candidate.score),
+        }
+    } else {
+        VerificationComparison {
+            accepted: true,
+            reason: format!(
+                "candidate SWE smoke score {} is not below baseline {}",
+                candidate.score, baseline.score
+            ),
+            baseline_score: Some(baseline.score),
+            candidate_score: Some(candidate.score),
+        }
+    }
 }
 
 fn benchmark_name(label: &str) -> String {
@@ -1824,6 +1890,23 @@ fn merge_execution_reports(
         &candidate_report.candidate_results,
     );
     let comparison = compare_verification(&baseline, &candidate);
+    let swe_smoke_comparison = compare_swe_smoke_scores(
+        baseline_report.scorecard.baseline_swe_smoke_score.as_ref(),
+        candidate_report
+            .scorecard
+            .candidate_swe_smoke_score
+            .as_ref(),
+    );
+    let comparison = if !swe_smoke_comparison.accepted {
+        VerificationComparison {
+            accepted: false,
+            reason: format!("{}; {}", comparison.reason, swe_smoke_comparison.reason),
+            baseline_score: comparison.baseline_score,
+            candidate_score: comparison.candidate_score,
+        }
+    } else {
+        comparison
+    };
     let rollback_preview = if rollback_mode == RollbackMode::Preview && !comparison.accepted {
         proposal.rollback.commands.clone()
     } else {
@@ -1846,6 +1929,7 @@ fn merge_execution_reports(
         scorecard: build_scorecard(
             &baseline_report.baseline_results,
             &candidate_report.candidate_results,
+            baseline_report.swe_smoke_result.as_ref(),
             candidate_report.swe_smoke_result.as_ref(),
         ),
         baseline_results: baseline_report.baseline_results,
@@ -2864,7 +2948,7 @@ mod tests {
             report
                 .verification_report
                 .scorecard
-                .swe_smoke_score
+                .candidate_swe_smoke_score
                 .as_ref()
                 .map(|score| score.score),
             Some(3.0)
@@ -2874,6 +2958,62 @@ mod tests {
         assert!(changelog.contains("SWE Smoke Result"));
         assert!(changelog.contains("swe smoke"));
         assert!(changelog.contains("score=3"));
+    }
+
+    #[test]
+    fn runner_rejects_swe_smoke_regression_even_when_other_verification_passes() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        setup_self_update_repo(tempdir.path());
+
+        let report = SelfUpdateRunner::for_workspace(tempdir.path())
+            .expect("runner should be created")
+            .run(
+                SelfUpdateRunSource::FeatureRequest(FeatureRequest::new(
+                    "reject SWE smoke regression",
+                )),
+                SelfUpdateRunOptions {
+                    candidate_commands: vec![super::CandidateUpdateCommand::new(
+                        CommandPlan::exec("apply accepted change", "sh apply_accept.sh", 30_000),
+                    )],
+                    verification_override: Some(test_workspace_swe_pipeline(tempdir.path())),
+                    rollback_policy: SelfUpdateRollbackPolicy::Execute,
+                    changelog_path: "docs/swe-regression.md".into(),
+                    ..SelfUpdateRunOptions::default()
+                },
+            )
+            .expect("rejected self-update should run");
+
+        assert_eq!(report.status, SelfUpdateRunStatus::RejectedRolledBack);
+        assert!(
+            report
+                .verification_report
+                .comparison
+                .reason
+                .contains("SWE smoke score 9")
+        );
+        assert_eq!(
+            report
+                .verification_report
+                .scorecard
+                .baseline_swe_smoke_score
+                .as_ref()
+                .map(|score| score.score),
+            Some(10.0)
+        );
+        assert_eq!(
+            report
+                .verification_report
+                .scorecard
+                .candidate_swe_smoke_score
+                .as_ref()
+                .map(|score| score.score),
+            Some(9.0)
+        );
+        assert_eq!(report.git_trace.final_ref, report.git_trace.baseline_ref);
+        let changelog = fs::read_to_string(tempdir.path().join("docs/swe-regression.md"))
+            .expect("rejected changelog should be written");
+        assert!(changelog.contains("SWE smoke score 9"));
+        assert!(changelog.contains("Accepted: false"));
     }
 
     #[test]
@@ -3331,6 +3471,33 @@ mod tests {
                 30_000,
             ),
             acceptance_rule: "test score pipeline".to_owned(),
+        }
+    }
+
+    fn test_workspace_swe_pipeline(path: &Path) -> VerificationPipeline {
+        write_script(path.join("baseline_score.sh"), "printf 'score=10\\n'\n");
+        write_script(path.join("candidate_score.sh"), "printf 'score=10\\n'\n");
+        write_script(
+            path.join("swe_state_score.sh"),
+            "if grep -q 'after accepted' app.txt; then printf 'score=9\\n'; else printf 'score=10\\n'; fi\n",
+        );
+        VerificationPipeline {
+            baseline_commands: vec![CommandPlan::exec(
+                "baseline SWE score",
+                "sh baseline_score.sh",
+                30_000,
+            )],
+            candidate_commands: vec![CommandPlan::exec(
+                "candidate SWE score",
+                "sh candidate_score.sh",
+                30_000,
+            )],
+            swe_smoke_command: CommandPlan::exec(
+                "candidate SWE smoke benchmark",
+                "sh swe_state_score.sh",
+                30_000,
+            ),
+            acceptance_rule: "test workspace-sensitive SWE pipeline".to_owned(),
         }
     }
 
