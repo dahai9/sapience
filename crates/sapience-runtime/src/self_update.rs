@@ -1020,8 +1020,7 @@ impl SelfUpdateExecutor {
                 .baseline_commands
                 .iter()
                 .filter(|command| {
-                    options.run_swe_smoke
-                        || !is_swe_smoke_command(command, &proposal.verification.swe_smoke_command)
+                    !is_swe_smoke_command(command, &proposal.verification.swe_smoke_command)
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -1030,7 +1029,16 @@ impl SelfUpdateExecutor {
             Vec::new()
         };
         let candidate_results = if options.verification_scope.runs_candidate() {
-            self.run_commands(&proposal.verification.candidate_commands)?
+            let candidate_commands = proposal
+                .verification
+                .candidate_commands
+                .iter()
+                .filter(|command| {
+                    !is_swe_smoke_command(command, &proposal.verification.swe_smoke_command)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            self.run_commands(&candidate_commands)?
         } else {
             Vec::new()
         };
@@ -1897,15 +1905,15 @@ fn merge_execution_reports(
             .candidate_swe_smoke_score
             .as_ref(),
     );
-    let comparison = if !swe_smoke_comparison.accepted {
+    let comparison = if swe_smoke_comparison.accepted {
+        comparison
+    } else {
         VerificationComparison {
             accepted: false,
             reason: format!("{}; {}", comparison.reason, swe_smoke_comparison.reason),
             baseline_score: comparison.baseline_score,
             candidate_score: comparison.candidate_score,
         }
-    } else {
-        comparison
     };
     let rollback_preview = if rollback_mode == RollbackMode::Preview && !comparison.accepted {
         proposal.rollback.commands.clone()
@@ -3393,6 +3401,7 @@ mod tests {
         init_git_repo(path);
         write_script(path.join("baseline.sh"), "printf 'score=1\\n'\n");
         write_script(path.join("candidate_pass.sh"), "printf 'score=2\\n'\n");
+        write_script(path.join("swe_pass.sh"), "printf 'score=2\\n'\n");
         write_script(
             path.join("candidate_fail.sh"),
             "printf 'score=0\\n'\nexit 7\n",
@@ -3429,7 +3438,7 @@ mod tests {
             )],
             swe_smoke_command: CommandPlan::exec(
                 "candidate SWE smoke benchmark",
-                "sh candidate_pass.sh",
+                "sh swe_pass.sh",
                 30_000,
             ),
             acceptance_rule: "test pipeline".to_owned(),
