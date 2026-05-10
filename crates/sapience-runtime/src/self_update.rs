@@ -725,27 +725,9 @@ impl SelfUpdateRunner {
         }
         let mut rollback_results = Vec::new();
         let mut commit_results = Vec::new();
-        let mut changelog_path = None;
         let mut accepted_commit = None;
 
         let status = if verification_report.comparison.accepted {
-            let git_trace_preview = SelfUpdateGitTrace {
-                baseline_ref: baseline_ref.clone(),
-                final_ref: baseline_ref.clone(),
-                accepted_commit: None,
-                changelog_path: None,
-            };
-            let changelog =
-                render_execution_changelog(&proposal, &verification_report, &git_trace_preview);
-            let written_path = self.write_changelog(&options.changelog_path, &changelog)?;
-            changelog_path = Some(relative_or_display(
-                &written_path,
-                &self.executor.workspace_root,
-            ));
-            if options.commit_policy == SelfUpdateCommitPolicy::Commit {
-                commit_results = self.commit_accepted_change(&options.commit_message)?;
-                accepted_commit = Some(self.git_ref()?);
-            }
             SelfUpdateRunStatus::Accepted
         } else if options.rollback_policy == SelfUpdateRollbackPolicy::Execute {
             rollback_results = self.rollback_to_baseline(&baseline_ref)?;
@@ -755,19 +737,39 @@ impl SelfUpdateRunner {
         };
 
         let final_ref = self.git_ref()?;
+        let git_trace_preview = SelfUpdateGitTrace {
+            baseline_ref: baseline_ref.clone(),
+            final_ref,
+            accepted_commit: accepted_commit.clone(),
+            changelog_path: None,
+        };
+        let changelog =
+            render_execution_changelog(&proposal, &verification_report, &git_trace_preview);
+        let written_path = self.write_changelog(&options.changelog_path, &changelog)?;
+        let changelog_path = Some(relative_or_display(
+            &written_path,
+            &self.executor.workspace_root,
+        ));
+        if status == SelfUpdateRunStatus::Accepted
+            && options.commit_policy == SelfUpdateCommitPolicy::Commit
+        {
+            commit_results = self.commit_accepted_change(&options.commit_message)?;
+            accepted_commit = Some(self.git_ref()?);
+        }
+        let final_ref = self.git_ref()?;
         let summary = match status {
             SelfUpdateRunStatus::Accepted => {
                 format!("accepted proposal {} and wrote changelog", proposal.id)
             }
             SelfUpdateRunStatus::RejectedPreviewRollback => {
                 format!(
-                    "rejected proposal {} without destructive rollback",
+                    "rejected proposal {} without destructive rollback and wrote changelog",
                     proposal.id
                 )
             }
             SelfUpdateRunStatus::RejectedRolledBack => {
                 format!(
-                    "rejected proposal {} and rolled back to baseline",
+                    "rejected proposal {} and rolled back to baseline with changelog",
                     proposal.id
                 )
             }
@@ -2827,7 +2829,10 @@ mod tests {
             Some(9.0)
         );
         assert_eq!(report.git_trace.final_ref, report.git_trace.baseline_ref);
-        assert!(!tempdir.path().join("docs/rejected.md").exists());
+        let changelog = fs::read_to_string(tempdir.path().join("docs/rejected.md"))
+            .expect("rejected score changelog should be written");
+        assert!(changelog.contains("Accepted: false"));
+        assert!(changelog.contains("regressed"));
     }
 
     #[test]
@@ -2886,6 +2891,7 @@ mod tests {
                     )],
                     verification_override: Some(test_pipeline(false)),
                     rollback_policy: SelfUpdateRollbackPolicy::Execute,
+                    changelog_path: "docs/rejected-rollback.md".into(),
                     ..SelfUpdateRunOptions::default()
                 },
             )
@@ -2898,7 +2904,16 @@ mod tests {
             "before\n"
         );
         assert!(!tempdir.path().join("generated.txt").exists());
-        assert!(git_status(tempdir.path()).trim().is_empty());
+        assert_eq!(
+            report.git_trace.changelog_path.as_deref(),
+            Some("docs/rejected-rollback.md")
+        );
+        let changelog = fs::read_to_string(tempdir.path().join("docs/rejected-rollback.md"))
+            .expect("rejected changelog should be written");
+        assert!(changelog.contains("Accepted: false"));
+        assert!(changelog.contains("Benchmark Scorecard"));
+        assert!(changelog.contains("Git Trace"));
+        assert!(git_status(tempdir.path()).contains("?? docs/"));
     }
 
     #[test]
@@ -2915,6 +2930,7 @@ mod tests {
                         CommandPlan::exec("apply rejected change", "sh apply_reject.sh", 30_000),
                     )],
                     verification_override: Some(test_pipeline(false)),
+                    changelog_path: "docs/rejected-preview.md".into(),
                     ..SelfUpdateRunOptions::default()
                 },
             )
@@ -2931,6 +2947,14 @@ mod tests {
         let status = git_status(tempdir.path());
         assert!(status.contains("M app.txt"));
         assert!(status.contains("?? generated.txt"));
+        assert_eq!(
+            report.git_trace.changelog_path.as_deref(),
+            Some("docs/rejected-preview.md")
+        );
+        let changelog = fs::read_to_string(tempdir.path().join("docs/rejected-preview.md"))
+            .expect("preview changelog should be written");
+        assert!(changelog.contains("Accepted: false"));
+        assert!(changelog.contains("Rollback Preview"));
     }
 
     #[test]
