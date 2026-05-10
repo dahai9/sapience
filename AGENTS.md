@@ -56,6 +56,10 @@ For self-update work, keep the runtime, CLI, tools, and README in sync. Verify t
 full loop with the smallest relevant crate tests first, then `just ci`; when the
 change affects self-update planning or rollback behavior, also check the changelog
 and scorecard paths in `crates/sapience-runtime/src/self_update.rs`.
+When the gate semantics change, keep baseline verification and SWE smoke separate:
+the candidate verification path should not reuse the smoke command as a regular
+verification step, and tests should cover both ordinary score regression and SWE
+smoke regression.
 
 Avoid mutating global process environment in tests when you can pass dependencies explicitly. Be patient with Rust builds and test runs; a slow compile is normal and not a reason to interrupt the command.
 
