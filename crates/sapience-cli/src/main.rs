@@ -4,7 +4,6 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -16,17 +15,19 @@ use sapience_protocol::{SessionId, TurnEvent, UserInput};
 use sapience_runtime::{
     RunningTurn, Runtime, RuntimeOptions, RuntimeSession,
     self_update::{
-        CandidateUpdateCommand, CommandPlan, FeatureRequest, IdleSelfUpdateMode,
-        IdleSelfUpdatePolicy, IdleSelfUpdateScheduler, IdleSelfUpdateSource, IdleSelfUpdateTick,
-        IdleSelfUpdateTickReport, IdleSelfUpdateTickStatus, SelfUpdateCommitPolicy,
-        SelfUpdateExecutionOptions, SelfUpdateExecutor, SelfUpdatePlanner,
-        SelfUpdateRollbackPolicy, SelfUpdateRunOptions, SelfUpdateRunSource, SelfUpdateRunner,
-        render_changelog, render_execution_changelog,
+        CandidateUpdateCommand, CommandPlan, ExternalSweBenchHarnessPlan, FeatureRequest,
+        IdleSelfUpdateMode, IdleSelfUpdatePolicy, IdleSelfUpdateScheduler, IdleSelfUpdateSource,
+        IdleSelfUpdateTick, IdleSelfUpdateTickReport, IdleSelfUpdateTickStatus,
+        SelfUpdateCommitPolicy, SelfUpdateExecutionOptions, SelfUpdateExecutor,
+        SelfUpdateOrchestrator, SelfUpdateOrchestratorOptions, SelfUpdateOrchestratorReport,
+        SelfUpdatePlanner, SelfUpdateRollbackPolicy, SelfUpdateRunOptions, SelfUpdateRunner,
+        UpdateProposal, render_changelog, render_execution_changelog,
     },
 };
 use sapience_tools::{
     ToolRegistry, register_codex_edit_tools, register_codex_read_tools, register_self_modify_tools,
     register_shell_tools, register_swe_edit_tools, register_swe_read_tools,
+    sandbox::{SandboxRunner, executable_from_env_or_path},
 };
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use unicode_width::UnicodeWidthChar;
@@ -35,12 +36,15 @@ mod config;
 
 use crate::config::{AppConfig, ModelProvider, Toolset};
 
+const GIT_ENV: &str = "SAPIENCE_GIT";
+const ENV_ENV: &str = "SAPIENCE_ENV";
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli_args = parse_cli_args(env::args().skip(1))?;
     validate_cli_args(&cli_args)?;
     if has_self_update_command(&cli_args) {
-        return run_self_update_command(&cli_args);
+        return Box::pin(run_self_update_command(&cli_args)).await;
     }
     if cli_args.swe_bench_instances.is_some() {
         return run_swe_bench_batch(&cli_args).await;
@@ -147,14 +151,28 @@ struct SelfUpdateCli {
     source: SelfUpdateSource,
     mode: SelfUpdateMode,
     include_swe_smoke: bool,
+    external_swe_bench: Option<ExternalSweBenchConfig>,
     rollback_policy: SelfUpdateRollbackPolicy,
     commit_policy: SelfUpdateCommitPolicy,
     candidate_commands: Vec<String>,
     changelog_path: Option<PathBuf>,
+    max_candidate_attempts: usize,
     idle_seconds: u64,
     idle_min_seconds: u64,
     idle_runs_in_window: u32,
     idle_max_runs_per_window: u32,
+    idle_watch_interval_seconds: u64,
+    idle_watch_max_ticks: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct ExternalSweBenchConfig {
+    name: Option<String>,
+    baseline_command: Option<String>,
+    candidate_command: Option<String>,
+    artifact_dir: Option<PathBuf>,
+    baseline_report_path: Option<PathBuf>,
+    candidate_report_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -172,6 +190,13 @@ enum SelfUpdateMode {
     ExecuteVerification,
     RunCycle,
     IdleCheck,
+    IdleWatch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct IdleWatchState {
+    observed_idle_seconds: u64,
+    runs_started_in_window: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -309,6 +334,11 @@ fn parse_self_update_flag(arg: &str, self_update: &mut SelfUpdateCli) -> bool {
             self_update.mode = SelfUpdateMode::IdleCheck;
             true
         }
+        "--self-update-idle-watch" => {
+            self_update.source = SelfUpdateSource::History;
+            self_update.mode = SelfUpdateMode::IdleWatch;
+            true
+        }
         "--self-update-from-history" => {
             self_update.source = SelfUpdateSource::History;
             true
@@ -346,6 +376,11 @@ fn parse_self_update_value_flag(
         self_update.changelog_path = Some(path);
         return Ok(true);
     }
+    if let Some(value) = parse_value_flag(arg, "--self-update-max-candidate-attempts", args)? {
+        self_update.max_candidate_attempts =
+            parse_nonzero_usize_flag("--self-update-max-candidate-attempts", &value)?;
+        return Ok(true);
+    }
     if let Some(value) = parse_value_flag(arg, "--self-update-idle-seconds", args)? {
         self_update.idle_seconds = parse_u64_flag("--self-update-idle-seconds", &value)?;
         return Ok(true);
@@ -364,27 +399,110 @@ fn parse_self_update_value_flag(
             parse_u32_flag("--self-update-idle-max-runs", &value)?;
         return Ok(true);
     }
+    if let Some(value) = parse_value_flag(arg, "--self-update-idle-watch-interval", args)? {
+        self_update.idle_watch_interval_seconds =
+            parse_u64_flag("--self-update-idle-watch-interval", &value)?;
+        return Ok(true);
+    }
+    if let Some(value) = parse_value_flag(arg, "--self-update-idle-watch-max-ticks", args)? {
+        self_update.idle_watch_max_ticks = Some(parse_u32_flag(
+            "--self-update-idle-watch-max-ticks",
+            &value,
+        )?);
+        return Ok(true);
+    }
+    if let Some(value) = parse_value_flag(arg, "--self-update-external-swe-bench-name", args)? {
+        self_update
+            .external_swe_bench
+            .get_or_insert_with(Default::default)
+            .name = Some(value);
+        return Ok(true);
+    }
+    if let Some(value) = parse_value_flag(
+        arg,
+        "--self-update-external-swe-bench-baseline-command",
+        args,
+    )? {
+        self_update
+            .external_swe_bench
+            .get_or_insert_with(Default::default)
+            .baseline_command = Some(value);
+        return Ok(true);
+    }
+    if let Some(value) = parse_value_flag(
+        arg,
+        "--self-update-external-swe-bench-candidate-command",
+        args,
+    )? {
+        self_update
+            .external_swe_bench
+            .get_or_insert_with(Default::default)
+            .candidate_command = Some(value);
+        return Ok(true);
+    }
+    if let Some(path) = parse_path_flag(arg, "--self-update-external-swe-bench-artifact-dir", args)?
+    {
+        self_update
+            .external_swe_bench
+            .get_or_insert_with(Default::default)
+            .artifact_dir = Some(path);
+        return Ok(true);
+    }
+    if let Some(path) = parse_path_flag(
+        arg,
+        "--self-update-external-swe-bench-baseline-report",
+        args,
+    )? {
+        self_update
+            .external_swe_bench
+            .get_or_insert_with(Default::default)
+            .baseline_report_path = Some(path);
+        return Ok(true);
+    }
+    if let Some(path) = parse_path_flag(
+        arg,
+        "--self-update-external-swe-bench-candidate-report",
+        args,
+    )? {
+        self_update
+            .external_swe_bench
+            .get_or_insert_with(Default::default)
+            .candidate_report_path = Some(path);
+        return Ok(true);
+    }
     Ok(false)
 }
 
 fn validate_cli_args(args: &CliArgs) -> Result<()> {
-    if has_self_update_command(args)
-        && (args.swe_bench_instance.is_some()
-            || args.swe_bench_instances.is_some()
-            || args.swe_bench_workspace_root.is_some()
-            || args.swe_bench_prediction.is_some()
-            || args.swe_bench_report.is_some()
-            || args.swe_bench_reset_worktree)
-    {
+    validate_self_update_cli_args(args)?;
+    validate_swe_bench_cli_args(args)?;
+    Ok(())
+}
+
+fn validate_self_update_cli_args(args: &CliArgs) -> Result<()> {
+    if has_self_update_command(args) && has_swe_bench_flags(args) {
         bail!("--self-update-plan cannot be combined with SWE-bench flags");
     }
 
-    if has_self_update_idle_policy_flags(args)
-        && !matches!(args.self_update.mode, SelfUpdateMode::IdleCheck)
-    {
-        bail!("self-update idle policy flags require --self-update-idle-check");
-    }
+    validate_self_update_idle_flags(args)?;
+    validate_self_update_candidate_flags(args)
+}
 
+fn validate_self_update_idle_flags(args: &CliArgs) -> Result<()> {
+    if has_self_update_idle_policy_flags(args)
+        && !matches!(
+            args.self_update.mode,
+            SelfUpdateMode::IdleCheck | SelfUpdateMode::IdleWatch
+        )
+    {
+        bail!(
+            "self-update idle policy flags require --self-update-idle-check or --self-update-idle-watch"
+        );
+    }
+    Ok(())
+}
+
+fn validate_self_update_candidate_flags(args: &CliArgs) -> Result<()> {
     let candidate_run_mode = is_self_update_candidate_run_mode(args);
 
     if args.self_update.include_swe_smoke
@@ -395,43 +513,72 @@ fn validate_cli_args(args: &CliArgs) -> Result<()> {
             "--self-update-include-swe-smoke requires --self-update-execute-verification, --self-update-run, or --self-update-idle-check with --self-update-candidate-command"
         );
     }
-
     if !args.self_update.candidate_commands.is_empty()
         && !matches!(
             args.self_update.mode,
-            SelfUpdateMode::RunCycle | SelfUpdateMode::IdleCheck
+            SelfUpdateMode::RunCycle | SelfUpdateMode::IdleCheck | SelfUpdateMode::IdleWatch
         )
     {
         bail!(
             "--self-update-candidate-command requires --self-update-run or --self-update-idle-check"
         );
     }
-
     if args.self_update.changelog_path.is_some() && !candidate_run_mode {
         bail!(
             "--self-update-changelog requires --self-update-run or --self-update-idle-check with --self-update-candidate-command"
         );
     }
-
-    if matches!(args.self_update.mode, SelfUpdateMode::RunCycle)
-        && args.self_update.candidate_commands.is_empty()
-    {
-        bail!("--self-update-run requires at least one --self-update-candidate-command");
+    if args.self_update.max_candidate_attempts != 0 && !candidate_run_mode {
+        bail!(
+            "--self-update-max-candidate-attempts requires --self-update-run or --self-update-idle-check with --self-update-candidate-command"
+        );
     }
-
     if args.self_update.rollback_policy == SelfUpdateRollbackPolicy::Execute && !candidate_run_mode
     {
         bail!(
             "--self-update-rollback-on-reject requires --self-update-run or --self-update-idle-check with --self-update-candidate-command"
         );
     }
-
     if args.self_update.commit_policy == SelfUpdateCommitPolicy::Commit && !candidate_run_mode {
         bail!(
             "--self-update-commit-on-accept requires --self-update-run or --self-update-idle-check with --self-update-candidate-command"
         );
     }
+    validate_self_update_external_swe_bench_flags(args, candidate_run_mode)?;
+    Ok(())
+}
 
+fn validate_self_update_external_swe_bench_flags(
+    args: &CliArgs,
+    candidate_run_mode: bool,
+) -> Result<()> {
+    let config = &args.self_update.external_swe_bench;
+    let Some(config) = config.as_ref() else {
+        return Ok(());
+    };
+    if !candidate_run_mode {
+        bail!(
+            "--self-update-external-swe-bench-* requires --self-update-run or --self-update-idle-check with --self-update-candidate-command"
+        );
+    }
+    if config.name.is_none()
+        || config.baseline_command.is_none()
+        || config.candidate_command.is_none()
+        || config.artifact_dir.is_none()
+    {
+        bail!(
+            "--self-update-external-swe-bench-* requires name, baseline-command, candidate-command, and artifact-dir"
+        );
+    }
+    if config.baseline_report_path.is_some() != config.candidate_report_path.is_some() {
+        bail!(
+            "--self-update-external-swe-bench official report mode requires both baseline-report and candidate-report"
+        );
+    }
+    Ok(())
+}
+
+fn validate_swe_bench_cli_args(args: &CliArgs) -> Result<()> {
     if args.swe_bench_prediction.is_some()
         && args.swe_bench_instance.is_none()
         && args.swe_bench_instances.is_none()
@@ -475,6 +622,15 @@ fn validate_cli_args(args: &CliArgs) -> Result<()> {
     Ok(())
 }
 
+const fn has_swe_bench_flags(args: &CliArgs) -> bool {
+    args.swe_bench_instance.is_some()
+        || args.swe_bench_instances.is_some()
+        || args.swe_bench_workspace_root.is_some()
+        || args.swe_bench_prediction.is_some()
+        || args.swe_bench_report.is_some()
+        || args.swe_bench_reset_worktree
+}
+
 const fn has_self_update_command(args: &CliArgs) -> bool {
     !matches!(args.self_update.source, SelfUpdateSource::Off)
         || !matches!(args.self_update.mode, SelfUpdateMode::Plan)
@@ -489,6 +645,7 @@ const fn has_self_update_command(args: &CliArgs) -> bool {
         )
         || !args.self_update.candidate_commands.is_empty()
         || args.self_update.changelog_path.is_some()
+        || args.self_update.max_candidate_attempts != 0
         || args.self_update.idle_seconds != 0
         || args.self_update.idle_min_seconds != 0
         || args.self_update.idle_runs_in_window != 0
@@ -497,8 +654,10 @@ const fn has_self_update_command(args: &CliArgs) -> bool {
 
 const fn is_self_update_candidate_run_mode(args: &CliArgs) -> bool {
     matches!(args.self_update.mode, SelfUpdateMode::RunCycle)
-        || (matches!(args.self_update.mode, SelfUpdateMode::IdleCheck)
-            && !args.self_update.candidate_commands.is_empty())
+        || (matches!(
+            args.self_update.mode,
+            SelfUpdateMode::IdleCheck | SelfUpdateMode::IdleWatch
+        ) && !args.self_update.candidate_commands.is_empty())
 }
 
 const fn has_self_update_idle_policy_flags(args: &CliArgs) -> bool {
@@ -506,6 +665,8 @@ const fn has_self_update_idle_policy_flags(args: &CliArgs) -> bool {
         || args.self_update.idle_min_seconds != 0
         || args.self_update.idle_runs_in_window != 0
         || args.self_update.idle_max_runs_per_window != 0
+        || args.self_update.idle_watch_interval_seconds != 0
+        || args.self_update.idle_watch_max_ticks.is_some()
 }
 
 fn parse_path_flag(
@@ -564,6 +725,16 @@ fn parse_u32_flag(flag: &str, value: &str) -> Result<u32> {
         .with_context(|| format!("invalid {flag} value: {value}"))
 }
 
+fn parse_nonzero_usize_flag(flag: &str, value: &str) -> Result<usize> {
+    let parsed = value
+        .parse::<usize>()
+        .with_context(|| format!("invalid {flag} value: {value}"))?;
+    if parsed == 0 {
+        bail!("{flag} must be greater than 0");
+    }
+    Ok(parsed)
+}
+
 fn parse_output_format(value: &str) -> Result<OutputFormat> {
     match value {
         "human" => Ok(OutputFormat::Human),
@@ -597,7 +768,7 @@ fn load_cli_prompt(args: &CliArgs) -> Result<String> {
     render_swe_bench_prompt(&instance)
 }
 
-fn run_self_update_command(args: &CliArgs) -> Result<()> {
+async fn run_self_update_command(args: &CliArgs) -> Result<()> {
     let request = load_cli_prompt(args)?;
     let trimmed_request = request.trim();
     if trimmed_request.is_empty() {
@@ -606,7 +777,20 @@ fn run_self_update_command(args: &CliArgs) -> Result<()> {
 
     let workspace_root = resolve_workspace_root(args.workspace.clone())?;
     if matches!(args.self_update.mode, SelfUpdateMode::IdleCheck) {
-        return run_self_update_idle_check(args, workspace_root, trimmed_request);
+        return Box::pin(run_self_update_idle_check(
+            args,
+            workspace_root,
+            trimmed_request,
+        ))
+        .await;
+    }
+    if matches!(args.self_update.mode, SelfUpdateMode::IdleWatch) {
+        return Box::pin(run_self_update_idle_watch(
+            args,
+            workspace_root,
+            trimmed_request,
+        ))
+        .await;
     }
 
     let planner = SelfUpdatePlanner::for_workspace(workspace_root.clone());
@@ -617,40 +801,7 @@ fn run_self_update_command(args: &CliArgs) -> Result<()> {
     };
 
     if matches!(args.self_update.mode, SelfUpdateMode::RunCycle) {
-        let source = if matches!(args.self_update.source, SelfUpdateSource::History) {
-            SelfUpdateRunSource::History(trimmed_request.to_owned())
-        } else {
-            SelfUpdateRunSource::FeatureRequest(FeatureRequest::new(trimmed_request.to_owned()))
-        };
-        let report = SelfUpdateRunner::for_workspace(workspace_root)?.run(
-            source,
-            SelfUpdateRunOptions {
-                candidate_commands: build_self_update_candidate_commands(args),
-                verification_override: None,
-                verification: SelfUpdateExecutionOptions {
-                    run_swe_smoke: args.self_update.include_swe_smoke,
-                    ..SelfUpdateExecutionOptions::default()
-                },
-                rollback_policy: args.self_update.rollback_policy,
-                commit_policy: args.self_update.commit_policy,
-                changelog_path: args
-                    .self_update
-                    .changelog_path
-                    .clone()
-                    .unwrap_or_else(|| "docs/self-update-changelog.md".into()),
-                commit_message: "self-update-accepted-change".to_owned(),
-            },
-        )?;
-        match args.output_format {
-            OutputFormat::Human => {
-                println!("{}", report.summary);
-            }
-            OutputFormat::Json => {
-                serde_json::to_writer_pretty(io::stdout(), &report)?;
-                println!();
-            }
-        }
-        return Ok(());
+        return run_self_update_cycle(args, workspace_root, trimmed_request).await;
     }
 
     if matches!(args.self_update.mode, SelfUpdateMode::ExecuteVerification) {
@@ -690,6 +841,7 @@ fn run_self_update_command(args: &CliArgs) -> Result<()> {
     match args.output_format {
         OutputFormat::Human => {
             println!("{}", render_changelog(&proposal, None));
+            println!("\n{}", proposal.implementation_prompt);
         }
         OutputFormat::Json => {
             serde_json::to_writer_pretty(io::stdout(), &proposal)?;
@@ -699,46 +851,181 @@ fn run_self_update_command(args: &CliArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_self_update_idle_check(
+async fn run_self_update_cycle(
+    args: &CliArgs,
+    workspace_root: PathBuf,
+    request: &str,
+) -> Result<()> {
+    let candidate_commands = build_self_update_candidate_commands(args);
+    if candidate_commands.is_empty() {
+        return run_model_self_update_cycle(args, workspace_root, request).await;
+    }
+
+    let changelog_path = args
+        .self_update
+        .changelog_path
+        .clone()
+        .unwrap_or_else(|| "docs/self-update-changelog.md".into());
+    let commit_message = "self-update-accepted-change".to_owned();
+    let options = SelfUpdateOrchestratorOptions {
+        candidate_commands,
+        run_swe_smoke: true,
+        external_swe_bench: build_self_update_external_swe_bench(args),
+        commit_on_accept: args.self_update.commit_policy == SelfUpdateCommitPolicy::Commit,
+        rollback_on_reject: args.self_update.rollback_policy == SelfUpdateRollbackPolicy::Execute,
+        changelog_path,
+        attempt_ledger_path: "docs/self-update-attempts.jsonl".into(),
+        commit_message: Some(commit_message),
+        max_candidate_attempts: args.self_update.max_candidate_attempts.max(1),
+        ..SelfUpdateOrchestratorOptions::default()
+    };
+    let orchestrator = SelfUpdateOrchestrator::for_workspace(&workspace_root)?;
+    let orchestrated = if matches!(args.self_update.source, SelfUpdateSource::History) {
+        orchestrator.evolve_from_history(request, options)?
+    } else {
+        orchestrator.evolve_from_request(FeatureRequest::new(request.to_owned()), options)?
+    };
+    let report = orchestrated
+        .run_report
+        .context("orchestrated self-update did not produce a run report")?;
+
+    match args.output_format {
+        OutputFormat::Human => println!("{}", report.summary),
+        OutputFormat::Json => {
+            serde_json::to_writer_pretty(io::stdout(), &report)?;
+            println!();
+        }
+    }
+    Ok(())
+}
+
+async fn run_model_self_update_cycle(
+    args: &CliArgs,
+    workspace_root: PathBuf,
+    request: &str,
+) -> Result<()> {
+    let planner = SelfUpdatePlanner::for_workspace(workspace_root.clone());
+    let proposal = if matches!(args.self_update.source, SelfUpdateSource::History) {
+        planner.propose_from_history(request.lines())
+    } else {
+        planner.propose_feature(FeatureRequest::new(request.to_owned()))
+    };
+    let runtime = build_runtime(workspace_root.clone(), args.max_model_iterations)?;
+    let session = runtime.start_session(SessionId("self-update-cycle".to_owned()));
+    session.set_goal_plan(Some(proposal.goal_plan.clone()))?;
+    session.set_self_update_prompt(Some(proposal.implementation_prompt.clone()))?;
+
+    let orchestrated =
+        run_model_self_update_for_proposal(args, workspace_root, proposal, session).await?;
+    let report = orchestrated
+        .run_report
+        .as_ref()
+        .context("model self-update did not produce a run report")?;
+
+    match args.output_format {
+        OutputFormat::Human => println!("{}", report.summary),
+        OutputFormat::Json => {
+            serde_json::to_writer_pretty(io::stdout(), &orchestrated)?;
+            println!();
+        }
+    }
+    Ok(())
+}
+
+async fn run_model_self_update_for_proposal(
+    args: &CliArgs,
+    workspace_root: PathBuf,
+    proposal: UpdateProposal,
+    session: RuntimeSession<Box<dyn ModelClient>>,
+) -> Result<SelfUpdateOrchestratorReport> {
+    run_model_self_update_for_proposal_with_options(
+        workspace_root,
+        proposal,
+        session,
+        build_model_self_update_options(args),
+    )
+    .await
+}
+
+async fn run_model_self_update_for_proposal_with_options(
+    workspace_root: PathBuf,
+    proposal: UpdateProposal,
+    session: RuntimeSession<Box<dyn ModelClient>>,
+    options: SelfUpdateOrchestratorOptions,
+) -> Result<SelfUpdateOrchestratorReport> {
+    let implementation_prompt = proposal.implementation_prompt.clone();
+    SelfUpdateRunner::for_workspace(&workspace_root)?
+        .run_proposal_with_async_candidate_hook_attempts(proposal, options, |_| {
+            let implementation_prompt = implementation_prompt.clone();
+            async {
+                let outcome = run_session_turn_silent(&session, implementation_prompt).await?;
+                Ok(vec![candidate_turn_result(outcome)])
+            }
+        })
+        .await
+}
+
+fn build_model_self_update_options(args: &CliArgs) -> SelfUpdateOrchestratorOptions {
+    SelfUpdateOrchestratorOptions {
+        candidate_commands: Vec::new(),
+        external_swe_bench: build_self_update_external_swe_bench(args),
+        run_swe_smoke: true,
+        rollback_on_reject: args.self_update.rollback_policy == SelfUpdateRollbackPolicy::Execute,
+        commit_on_accept: args.self_update.commit_policy == SelfUpdateCommitPolicy::Commit,
+        changelog_path: args
+            .self_update
+            .changelog_path
+            .clone()
+            .unwrap_or_else(|| "docs/self-update-changelog.md".into()),
+        attempt_ledger_path: "docs/self-update-attempts.jsonl".into(),
+        commit_message: Some("self-update-accepted-change".to_owned()),
+        max_candidate_attempts: args.self_update.max_candidate_attempts.max(1),
+        ..SelfUpdateOrchestratorOptions::default()
+    }
+}
+
+fn build_self_update_external_swe_bench(args: &CliArgs) -> Option<ExternalSweBenchHarnessPlan> {
+    let config = args.self_update.external_swe_bench.as_ref()?;
+    let name = config.name.as_ref()?;
+    let baseline_command = config.baseline_command.as_ref()?;
+    let candidate_command = config.candidate_command.as_ref()?;
+    let artifact_dir = config.artifact_dir.as_ref()?;
+
+    let mut plan = ExternalSweBenchHarnessPlan::new(
+        name.clone(),
+        CommandPlan::exec(
+            format!("{name} baseline external SWE-bench"),
+            baseline_command.clone(),
+            600_000,
+        ),
+        CommandPlan::exec(
+            format!("{name} candidate external SWE-bench"),
+            candidate_command.clone(),
+            600_000,
+        ),
+    )
+    .with_artifact_dir(artifact_dir.clone());
+    if let (Some(baseline_report), Some(candidate_report)) =
+        (&config.baseline_report_path, &config.candidate_report_path)
+    {
+        plan = plan.with_official_report_paths(baseline_report.clone(), candidate_report.clone());
+    }
+    Some(plan)
+}
+
+async fn run_self_update_idle_check(
     args: &CliArgs,
     workspace_root: PathBuf,
     history: &str,
 ) -> Result<()> {
-    let candidate_commands = build_self_update_candidate_commands(args);
-    let mode = if candidate_commands.is_empty() {
-        IdleSelfUpdateMode::ProposalOnly
-    } else {
-        IdleSelfUpdateMode::Run(Box::new(SelfUpdateRunOptions {
-            candidate_commands,
-            verification_override: None,
-            verification: SelfUpdateExecutionOptions {
-                run_swe_smoke: args.self_update.include_swe_smoke,
-                ..SelfUpdateExecutionOptions::default()
-            },
-            rollback_policy: args.self_update.rollback_policy,
-            commit_policy: args.self_update.commit_policy,
-            changelog_path: args
-                .self_update
-                .changelog_path
-                .clone()
-                .unwrap_or_else(|| "docs/self-update-changelog.md".into()),
-            commit_message: "self-update-accepted-change".to_owned(),
-        }))
-    };
-    let policy = IdleSelfUpdatePolicy {
-        enabled: true,
-        min_idle_seconds: args.self_update.idle_min_seconds,
-        require_clean_worktree: args.require_clean_worktree,
-        max_runs_per_window: args.self_update.idle_max_runs_per_window,
-    };
-    let report = IdleSelfUpdateScheduler::for_workspace(workspace_root, policy)?.tick(
-        IdleSelfUpdateTick {
-            idle_seconds: args.self_update.idle_seconds,
-            runs_started_in_window: args.self_update.idle_runs_in_window,
-            source: IdleSelfUpdateSource::History(history.to_owned()),
-            mode,
-        },
-    )?;
+    let report = Box::pin(run_self_update_idle_tick(
+        args,
+        &workspace_root,
+        history,
+        args.self_update.idle_seconds,
+        args.self_update.idle_runs_in_window,
+    ))
+    .await?;
 
     match args.output_format {
         OutputFormat::Human => {
@@ -754,6 +1041,220 @@ fn run_self_update_idle_check(
         }
     }
     Ok(())
+}
+
+async fn run_self_update_idle_watch(
+    args: &CliArgs,
+    workspace_root: PathBuf,
+    history: &str,
+) -> Result<()> {
+    let interval_seconds = args.self_update.idle_watch_interval_seconds.max(1);
+    let max_ticks = args.self_update.idle_watch_max_ticks;
+    let mut tick_count = 0_u32;
+    let mut watch_state = IdleWatchState {
+        observed_idle_seconds: args.self_update.idle_seconds,
+        runs_started_in_window: args.self_update.idle_runs_in_window,
+    };
+    loop {
+        tick_count = tick_count.saturating_add(1);
+        let (idle_seconds, runs_started_in_window) =
+            next_idle_watch_tick(&mut watch_state, interval_seconds);
+        let report = Box::pin(run_self_update_idle_tick(
+            args,
+            &workspace_root,
+            history,
+            idle_seconds,
+            runs_started_in_window,
+        ))
+        .await?;
+        match args.output_format {
+            OutputFormat::Human => println!("idle watch tick {tick_count}: {}", report.summary),
+            OutputFormat::Json => {
+                serde_json::to_writer_pretty(
+                    io::stdout(),
+                    &serde_json::json!({
+                        "tick": tick_count,
+                        "report": report,
+                    }),
+                )?;
+                println!();
+            }
+        }
+        if matches!(
+            report.status,
+            IdleSelfUpdateTickStatus::Proposed | IdleSelfUpdateTickStatus::Ran
+        ) {
+            record_idle_watch_update_started(&mut watch_state);
+        }
+        if max_ticks.is_some_and(|limit| tick_count >= limit) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(interval_seconds)).await;
+    }
+    Ok(())
+}
+
+async fn run_self_update_idle_tick(
+    args: &CliArgs,
+    workspace_root: &Path,
+    history: &str,
+    idle_seconds: u64,
+    runs_started_in_window: u32,
+) -> Result<IdleSelfUpdateTickReport> {
+    let candidate_commands = build_self_update_candidate_commands(args);
+    if candidate_commands.is_empty() {
+        return Box::pin(run_model_idle_self_update_tick(
+            args,
+            workspace_root,
+            history,
+            idle_seconds,
+            runs_started_in_window,
+        ))
+        .await;
+    }
+    let policy = IdleSelfUpdatePolicy {
+        enabled: true,
+        min_idle_seconds: args.self_update.idle_min_seconds,
+        require_clean_worktree: args.require_clean_worktree,
+        max_runs_per_window: args.self_update.idle_max_runs_per_window,
+    };
+    IdleSelfUpdateScheduler::for_workspace(workspace_root, policy)?.tick(IdleSelfUpdateTick {
+        idle_seconds,
+        runs_started_in_window,
+        source: IdleSelfUpdateSource::History(history.to_owned()),
+        mode: IdleSelfUpdateMode::Run(Box::new(SelfUpdateRunOptions {
+            candidate_commands,
+            verification_override: None,
+            external_swe_bench: build_self_update_external_swe_bench(args),
+            verification: SelfUpdateExecutionOptions {
+                run_swe_smoke: true,
+                ..SelfUpdateExecutionOptions::default()
+            },
+            rollback_policy: args.self_update.rollback_policy,
+            commit_policy: args.self_update.commit_policy,
+            changelog_path: args
+                .self_update
+                .changelog_path
+                .clone()
+                .unwrap_or_else(|| "docs/self-update-changelog.md".into()),
+            commit_message: "self-update-accepted-change".to_owned(),
+            max_candidate_attempts: args.self_update.max_candidate_attempts.max(1),
+        })),
+    })
+}
+
+async fn run_model_idle_self_update_tick(
+    args: &CliArgs,
+    workspace_root: &Path,
+    history: &str,
+    idle_seconds: u64,
+    runs_started_in_window: u32,
+) -> Result<IdleSelfUpdateTickReport> {
+    Box::pin(run_model_idle_self_update_tick_inner(
+        args,
+        workspace_root,
+        history,
+        idle_seconds,
+        runs_started_in_window,
+        |_, workspace_root| async move {
+            let runtime = build_runtime(workspace_root, args.max_model_iterations)?;
+            let session = runtime.start_session(SessionId("idle-self-update-cycle".to_owned()));
+            Ok((session, build_model_self_update_options(args)))
+        },
+    ))
+    .await
+}
+
+#[cfg(test)]
+async fn run_model_idle_self_update_tick_with_runtime(
+    args: &CliArgs,
+    workspace_root: &Path,
+    history: &str,
+    idle_seconds: u64,
+    runs_started_in_window: u32,
+    session: RuntimeSession<Box<dyn ModelClient>>,
+    options: SelfUpdateOrchestratorOptions,
+) -> Result<IdleSelfUpdateTickReport> {
+    Box::pin(run_model_idle_self_update_tick_inner(
+        args,
+        workspace_root,
+        history,
+        idle_seconds,
+        runs_started_in_window,
+        |_, _| async { Ok((session, options)) },
+    ))
+    .await
+}
+
+async fn run_model_idle_self_update_tick_inner<F, Fut>(
+    args: &CliArgs,
+    workspace_root: &Path,
+    history: &str,
+    idle_seconds: u64,
+    runs_started_in_window: u32,
+    build_candidate_runtime: F,
+) -> Result<IdleSelfUpdateTickReport>
+where
+    F: FnOnce(UpdateProposal, PathBuf) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<(
+                RuntimeSession<Box<dyn ModelClient>>,
+                SelfUpdateOrchestratorOptions,
+            )>,
+        >,
+{
+    let policy = IdleSelfUpdatePolicy {
+        enabled: true,
+        min_idle_seconds: args.self_update.idle_min_seconds,
+        require_clean_worktree: args.require_clean_worktree,
+        max_runs_per_window: args.self_update.idle_max_runs_per_window,
+    };
+    let mut report = IdleSelfUpdateScheduler::for_workspace(workspace_root, policy)?.tick(
+        IdleSelfUpdateTick {
+            idle_seconds,
+            runs_started_in_window,
+            source: IdleSelfUpdateSource::History(history.to_owned()),
+            mode: IdleSelfUpdateMode::ProposalOnly,
+        },
+    )?;
+    if report.status != IdleSelfUpdateTickStatus::Proposed {
+        return Ok(report);
+    }
+
+    let proposal = report
+        .proposal
+        .clone()
+        .context("idle self-update proposed without proposal details")?;
+    let (session, options) =
+        build_candidate_runtime(proposal.clone(), workspace_root.to_path_buf()).await?;
+    session.set_goal_plan(Some(proposal.goal_plan.clone()))?;
+    session.set_self_update_prompt(Some(proposal.implementation_prompt.clone()))?;
+
+    let orchestrated = run_model_self_update_for_proposal_with_options(
+        workspace_root.to_path_buf(),
+        proposal,
+        session,
+        options,
+    )
+    .await?;
+    let run_report = orchestrated
+        .run_report
+        .context("idle model self-update did not produce a run report")?;
+    report.status = IdleSelfUpdateTickStatus::Ran;
+    report.summary = orchestrated.summary;
+    report.goal_plan = Some(run_report.proposal.goal_plan.clone());
+    report.run_report = Some(run_report);
+    Ok(report)
+}
+
+const fn next_idle_watch_tick(state: &mut IdleWatchState, interval_seconds: u64) -> (u64, u32) {
+    state.observed_idle_seconds = state.observed_idle_seconds.saturating_add(interval_seconds);
+    (state.observed_idle_seconds, state.runs_started_in_window)
+}
+
+const fn record_idle_watch_update_started(state: &mut IdleWatchState) {
+    state.runs_started_in_window = state.runs_started_in_window.saturating_add(1);
+    state.observed_idle_seconds = 0;
 }
 
 fn build_self_update_candidate_commands(args: &CliArgs) -> Vec<CandidateUpdateCommand> {
@@ -1132,59 +1633,89 @@ fn reset_swe_bench_worktree(workspace: &Path, instance: &serde_json::Value) -> R
 }
 
 fn collect_git_diff_for_prediction(workspace_root: &Path) -> Result<String> {
-    let git_dir = git_output(workspace_root, &["rev-parse", "--git-dir"], None)?;
-    let git_dir = PathBuf::from(git_dir.trim());
-    let index_path = if git_dir.is_absolute() {
-        git_dir.join("index")
-    } else {
-        workspace_root.join(git_dir).join("index")
-    };
-    let unique_suffix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let temp_index_parent = index_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let temp_index = temp_index_parent.join(format!(
-        "sapience-prediction-index-{}-{unique_suffix}",
-        std::process::id()
+    let mut diff =
+        git_output_with_status(workspace_root, &["diff", "--binary", "--no-ext-diff"], None)?;
+    let untracked = git_output(
+        workspace_root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        None,
+    )?;
+    let temp_empty_file = std::env::temp_dir().join(format!(
+        "sapience-empty-diff-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos())
     ));
-
-    match fs::copy(&index_path, &temp_index) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::File::create(&temp_index).with_context(|| {
-                format!(
-                    "failed to create temporary git index {}",
-                    temp_index.display()
-                )
-            })?;
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to copy git index {} to {}",
-                    index_path.display(),
-                    temp_index.display()
-                )
-            });
+    fs::File::create(&temp_empty_file).with_context(|| {
+        format!(
+            "failed to create temporary empty file for prediction diff {}",
+            temp_empty_file.display()
+        )
+    })?;
+    for path in untracked.split('\0').filter(|path| !path.trim().is_empty()) {
+        let untracked_diff = git_output_allowing_diff_exit(
+            workspace_root,
+            &[
+                "diff",
+                "--binary",
+                "--no-ext-diff",
+                "--no-index",
+                "--",
+                temp_empty_file.to_string_lossy().as_ref(),
+                path,
+            ],
+            None,
+        )?;
+        let untracked_diff = rewrite_untracked_diff_headers(&untracked_diff, path);
+        if !untracked_diff.is_empty() {
+            if !diff.ends_with('\n') && !diff.is_empty() {
+                diff.push('\n');
+            }
+            diff.push_str(&untracked_diff);
+            if !diff.ends_with('\n') {
+                diff.push('\n');
+            }
         }
     }
+    let _ = fs::remove_file(&temp_empty_file);
+    Ok(diff)
+}
 
-    let temp_index_value = temp_index.display().to_string();
-    let envs = [("GIT_INDEX_FILE", temp_index_value.as_str())];
-    let result = (|| {
-        git_output_with_status(workspace_root, &["add", "-N", "--", "."], Some(&envs))?;
-        git_output_with_status(
-            workspace_root,
-            &["diff", "--binary", "--no-ext-diff"],
-            Some(&envs),
-        )
-    })();
-
-    let _ = fs::remove_file(temp_index.with_extension("lock"));
-    let _ = fs::remove_file(&temp_index);
-    result
+fn rewrite_untracked_diff_headers(diff: &str, path: &str) -> String {
+    let mut lines = diff.lines();
+    let Some(first_line) = lines.next() else {
+        return String::new();
+    };
+    let Some(second_line) = lines.next() else {
+        return diff.to_owned();
+    };
+    let mut rewritten = String::new();
+    rewritten.push_str("diff --git a/");
+    rewritten.push_str(path);
+    rewritten.push_str(" b/");
+    rewritten.push_str(path);
+    rewritten.push('\n');
+    rewritten.push_str(&first_line.replacen("diff --git", "index", 1));
+    rewritten.push('\n');
+    rewritten.push_str("--- a/");
+    rewritten.push_str(path);
+    rewritten.push('\n');
+    rewritten.push_str("+++ b/");
+    rewritten.push_str(path);
+    rewritten.push('\n');
+    for line in lines {
+        rewritten.push_str(line);
+        rewritten.push('\n');
+    }
+    if !second_line.is_empty()
+        && !second_line.starts_with("--- ")
+        && !second_line.starts_with("+++")
+    {
+        rewritten.push_str(second_line);
+        rewritten.push('\n');
+    }
+    rewritten
 }
 
 fn git_output(
@@ -1196,35 +1727,98 @@ fn git_output(
     Ok(output)
 }
 
+fn git_output_allowing_diff_exit(
+    workspace_root: &std::path::Path,
+    args: &[&str],
+    envs: Option<&[(&str, &str)]>,
+) -> Result<String> {
+    let command = git_sandbox_command(args, envs);
+    let output = SandboxRunner::strict(workspace_root)?
+        .run_argv(&command, workspace_root, 600_000)
+        .with_context(|| {
+            format!(
+                "failed to execute sandboxed git {} in {}",
+                args.join(" "),
+                workspace_root.display()
+            )
+        })?;
+    if output.success || output.exit_code == Some(1) {
+        Ok(output.stdout)
+    } else {
+        bail!(
+            "git {} failed with status {}: {}",
+            args.join(" "),
+            output
+                .exit_code
+                .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
+            output.stderr
+        )
+    }
+}
+
 fn git_output_with_status(
     workspace_root: &std::path::Path,
     args: &[&str],
     envs: Option<&[(&str, &str)]>,
 ) -> Result<String> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(workspace_root);
-    command.args(args);
-    if let Some(envs) = envs {
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-    }
-    let output = command.output().with_context(|| {
-        format!(
-            "failed to execute git {} in {}",
-            args.join(" "),
-            workspace_root.display()
-        )
-    })?;
-    if !output.status.success() {
+    let command = git_sandbox_command(args, envs);
+    let output = SandboxRunner::strict(workspace_root)?
+        .run_argv(&command, workspace_root, 600_000)
+        .with_context(|| {
+            format!(
+                "failed to execute sandboxed git {} in {}",
+                args.join(" "),
+                workspace_root.display()
+            )
+        })?;
+    if !output.success {
         bail!(
             "git {} failed with status {}: {}",
             args.join(" "),
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
+            output
+                .exit_code
+                .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
+            output.stderr
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
+}
+
+fn git_sandbox_command(args: &[&str], envs: Option<&[(&str, &str)]>) -> Vec<String> {
+    git_sandbox_command_with_binaries(
+        args,
+        envs,
+        executable_from_env_or_path(ENV_ENV, "env")
+            .map(|path| path.display().to_string())
+            .as_deref(),
+        executable_from_env_or_path(GIT_ENV, "git")
+            .map(|path| path.display().to_string())
+            .as_deref(),
+    )
+}
+
+fn git_sandbox_command_with_binaries(
+    args: &[&str],
+    envs: Option<&[(&str, &str)]>,
+    env_binary: Option<&str>,
+    git_binary: Option<&str>,
+) -> Vec<String> {
+    let mut command = Vec::new();
+    if let Some(envs) = envs {
+        command.push(binary_from_override_or_name(env_binary, "env"));
+        for (key, value) in envs {
+            command.push(format!("{key}={value}"));
+        }
+    }
+    command.push(binary_from_override_or_name(git_binary, "git"));
+    command.extend(args.iter().map(|arg| (*arg).to_owned()));
+    command
+}
+
+fn binary_from_override_or_name(override_value: Option<&str>, fallback_name: &str) -> String {
+    override_value
+        .filter(|value| !value.trim().is_empty())
+        .map_or_else(|| fallback_name.to_owned(), str::to_owned)
 }
 
 fn required_json_string<'a>(
@@ -1330,16 +1924,24 @@ async fn run_interactive(
             {
                 idle_runs_in_window += 1;
                 last_idle_check = std::time::Instant::now();
-                match run_idle_self_update(&workspace_root, &history_lines) {
+                match run_idle_self_update(
+                    &workspace_root,
+                    runtime.request_log_path(),
+                    &history_lines,
+                ) {
                     Ok(report) => {
                         if report.status == IdleSelfUpdateTickStatus::Proposed {
                             println!("\n[idle self-update] {}", report.summary);
                             if let Some(proposal) = &report.proposal {
                                 println!("  title: {}", proposal.title);
                                 println!("  rationale: {}", proposal.rationale);
+                                session.set_self_update_prompt(Some(
+                                    proposal.implementation_prompt.clone(),
+                                ))?;
                             }
                             if let Some(goal_plan) = &report.goal_plan {
                                 current_goal_plan = Some(goal_plan.clone());
+                                session.set_goal_plan(Some(goal_plan.clone()))?;
                                 println!(
                                     "  active goals: {}",
                                     goal_plan
@@ -1350,10 +1952,30 @@ async fn run_interactive(
                                         .join(", ")
                                 );
                             }
+                            if let Some(proposal) = report.proposal.clone() {
+                                println!("  running candidate implementation turn");
+                                let run_report = run_idle_candidate_turn(
+                                    &session,
+                                    &workspace_root,
+                                    proposal,
+                                    &mut ctrl_c_state,
+                                )
+                                .await?;
+                                println!("  update status: {:?}", run_report.status);
+                                if let Some(changelog_path) = &run_report.git_trace.changelog_path {
+                                    println!("  changelog: {changelog_path}");
+                                }
+                            }
                         } else if report.status == IdleSelfUpdateTickStatus::Ran {
                             println!("\n[idle self-update] {}", report.summary);
                             if let Some(run_report) = &report.run_report {
                                 println!("  status: {:?}", run_report.status);
+                                current_goal_plan = Some(run_report.proposal.goal_plan.clone());
+                                session
+                                    .set_goal_plan(Some(run_report.proposal.goal_plan.clone()))?;
+                                session.set_self_update_prompt(Some(
+                                    run_report.proposal.implementation_prompt.clone(),
+                                ))?;
                             }
                         }
                     }
@@ -1370,17 +1992,23 @@ async fn run_interactive(
             ReplAction::Clear => {
                 ctrl_c_state.reset();
                 session.clear()?;
+                current_goal_plan = None;
                 println!("session context cleared");
             }
             ReplAction::Exit => return Ok(()),
             ReplAction::SelfUpdate => {
                 ctrl_c_state.reset();
                 last_idle_check = std::time::Instant::now();
-                match run_self_update_from_repl(&workspace_root, &history_lines) {
+                match run_self_update_from_repl(
+                    &workspace_root,
+                    runtime.request_log_path(),
+                    &history_lines,
+                ) {
                     Ok(report) => {
                         println!("\n{}", report.summary);
                         if let Some(goal_plan) = &report.goal_plan {
                             current_goal_plan = Some(goal_plan.clone());
+                            session.set_goal_plan(Some(goal_plan.clone()))?;
                             println!("Active goals:");
                             for goal in &goal_plan.active_goals {
                                 println!("  [{:?}] {}", goal.priority, goal.description);
@@ -1392,11 +2020,18 @@ async fn run_interactive(
                                 }
                             }
                         }
+                        if let Some(proposal) = &report.proposal {
+                            session.set_self_update_prompt(Some(
+                                proposal.implementation_prompt.clone(),
+                            ))?;
+                            println!("Implementation prompt queued for the next turn.");
+                        }
                         if let Some(run_report) = &report.run_report {
                             println!("Update status: {:?}", run_report.status);
                             if let Some(changelog_path) = &run_report.git_trace.changelog_path {
                                 println!("Changelog: {changelog_path}");
                             }
+                            session.set_goal_plan(Some(run_report.proposal.goal_plan.clone()))?;
                         }
                     }
                     Err(err) => {
@@ -1453,9 +2088,10 @@ async fn run_interactive(
 
 fn run_idle_self_update(
     workspace_root: &Path,
+    request_log_path: Option<PathBuf>,
     history_lines: &[String],
 ) -> Result<IdleSelfUpdateTickReport> {
-    let history_text = history_lines.join("\n");
+    let history_text = enrich_history_with_request_log(request_log_path, history_lines.join("\n"))?;
     let scheduler =
         IdleSelfUpdateScheduler::for_workspace(workspace_root, IdleSelfUpdatePolicy::default())?;
     let tick = IdleSelfUpdateTick {
@@ -1469,9 +2105,10 @@ fn run_idle_self_update(
 
 fn run_self_update_from_repl(
     workspace_root: &Path,
+    request_log_path: Option<PathBuf>,
     history_lines: &[String],
 ) -> Result<IdleSelfUpdateTickReport> {
-    let history_text = history_lines.join("\n");
+    let history_text = enrich_history_with_request_log(request_log_path, history_lines.join("\n"))?;
     let scheduler =
         IdleSelfUpdateScheduler::for_workspace(workspace_root, IdleSelfUpdatePolicy::default())?;
     let tick = IdleSelfUpdateTick {
@@ -1483,6 +2120,112 @@ fn run_self_update_from_repl(
     scheduler.tick(tick)
 }
 
+fn enrich_history_with_request_log(
+    request_log_path: Option<PathBuf>,
+    history_text: String,
+) -> Result<String> {
+    let Some(request_log_path) = request_log_path else {
+        return Ok(history_text);
+    };
+    let Ok(request_log_text) = fs::read_to_string(&request_log_path) else {
+        return Ok(history_text);
+    };
+
+    let mut extracted_lines = Vec::new();
+    for entry in request_log_text.split("\n\n") {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(messages) = value
+            .get("messages")
+            .and_then(|messages| messages.as_array())
+        else {
+            continue;
+        };
+        for message in messages {
+            let Some(content) = message.get("content").and_then(|content| content.as_str()) else {
+                continue;
+            };
+            extracted_lines.extend(
+                content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    }
+
+    if extracted_lines.is_empty() {
+        return Ok(history_text);
+    }
+
+    let mut combined = history_text;
+    if !combined.trim().is_empty() {
+        combined.push('\n');
+    }
+    combined.push_str(&extracted_lines.join("\n"));
+    Ok(combined)
+}
+
+async fn run_idle_candidate_turn(
+    session: &RuntimeSession<Box<dyn ModelClient>>,
+    workspace_root: &Path,
+    proposal: sapience_runtime::self_update::UpdateProposal,
+    ctrl_c_state: &mut CtrlCState,
+) -> Result<sapience_runtime::self_update::SelfUpdateRunReport> {
+    let runner = SelfUpdateRunner::for_workspace(workspace_root)?;
+    let implementation_prompt = proposal.implementation_prompt.clone();
+    runner
+        .run_proposal_with_async_candidate_hook(
+            proposal,
+            SelfUpdateRunOptions {
+                rollback_policy: SelfUpdateRollbackPolicy::Execute,
+                commit_policy: SelfUpdateCommitPolicy::Commit,
+                verification: SelfUpdateExecutionOptions {
+                    run_swe_smoke: true,
+                    ..SelfUpdateExecutionOptions::default()
+                },
+                changelog_path: "docs/self-update-changelog.md".into(),
+                commit_message: "self-update-accepted-change".to_owned(),
+                ..SelfUpdateRunOptions::default()
+            },
+            || async {
+                let outcome =
+                    run_session_turn(session, implementation_prompt, ctrl_c_state).await?;
+                Ok(vec![candidate_turn_result(outcome)])
+            },
+        )
+        .await
+}
+
+fn candidate_turn_result(
+    outcome: TurnOutcome,
+) -> sapience_runtime::self_update::CommandExecutionResult {
+    let success = matches!(outcome, TurnOutcome::Completed);
+    sapience_runtime::self_update::CommandExecutionResult {
+        label: "model self-update implementation turn".to_owned(),
+        cmd: "sapience runtime turn".to_owned(),
+        workdir: ".".to_owned(),
+        success,
+        exit_code: if success { Some(0) } else { Some(1) },
+        timed_out: false,
+        sandbox: sapience_runtime::self_update::SandboxExecutionMetadata {
+            backend: "model-turn".to_owned(),
+            workspace_write: true,
+            network_disabled: true,
+        },
+        stdout: format!("{outcome:?}"),
+        stderr: String::new(),
+        score: None,
+        duration_ms: 0,
+    }
+}
+
 async fn run_session_turn(
     session: &RuntimeSession<Box<dyn ModelClient>>,
     prompt: String,
@@ -1490,6 +2233,23 @@ async fn run_session_turn(
 ) -> Result<TurnOutcome> {
     let turn = session.run_turn_controlled(UserInput { prompt })?;
     print_running_turn(turn, ctrl_c_state).await
+}
+
+async fn run_session_turn_silent(
+    session: &RuntimeSession<Box<dyn ModelClient>>,
+    prompt: String,
+) -> Result<TurnOutcome> {
+    let mut events = session.run_turn(UserInput { prompt })?;
+    let mut failure_message = None;
+    while let Some(event) = events.next().await {
+        if let TurnEvent::TurnFailed { message, .. } = event {
+            failure_message = Some(message);
+        }
+    }
+    if let Some(message) = failure_message {
+        bail!("turn failed: {message}");
+    }
+    Ok(TurnOutcome::Completed)
 }
 
 async fn print_turn_events(
@@ -1865,20 +2625,72 @@ impl EventPrinter {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::fs;
+    use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::Mutex;
 
     use super::{
         CliArgs, EventPrinter, OutputFormat, ReplAction, SelfUpdateCli, SelfUpdateCommitPolicy,
-        SelfUpdateMode, SelfUpdateRollbackPolicy, SelfUpdateSource, build_tool_registry,
-        char_display_width, collect_git_diff_for_prediction, ensure_clean_worktree,
+        SelfUpdateMode, SelfUpdateRollbackPolicy, SelfUpdateSource, binary_from_override_or_name,
+        build_self_update_external_swe_bench, build_tool_registry, char_display_width,
+        collect_git_diff_for_prediction, ensure_clean_worktree, git_sandbox_command_with_binaries,
         load_cli_prompt, load_swe_bench_instances, parse_cli_args, parse_repl_action,
         prompt_from_args, resolve_swe_bench_instance_workspace, resolve_workspace_root,
-        validate_cli_args, write_swe_bench_prediction,
+        run_model_idle_self_update_tick_with_runtime, validate_cli_args,
+        write_swe_bench_prediction,
     };
     use crate::config::Toolset;
-    use sapience_protocol::{TurnEvent, TurnId};
+    use anyhow::{Result, anyhow};
+    use async_trait::async_trait;
+    use sapience_model::{ModelClient, ModelEvent, ModelRequest};
+    use sapience_protocol::{SessionId, ToolCall, ToolCallId, TurnEvent, TurnId};
+    use sapience_runtime::{
+        Runtime, RuntimeOptions,
+        self_update::{
+            CommandPlan, ExternalSweBenchHarnessPlan, IdleSelfUpdateTickStatus,
+            SelfUpdateOrchestratorOptions, SelfUpdateRunStatus, VerificationPipeline,
+        },
+    };
+    use sapience_tools::{ToolRegistry, register_self_modify_tools};
     use tempfile::tempdir;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    #[derive(Debug)]
+    struct ScriptedModelClient {
+        streams: Mutex<VecDeque<Vec<ModelEvent>>>,
+    }
+
+    impl ScriptedModelClient {
+        fn new(streams: Vec<Vec<ModelEvent>>) -> Self {
+            Self {
+                streams: Mutex::new(VecDeque::from(streams)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ModelClient for ScriptedModelClient {
+        async fn stream(&self, _request: ModelRequest) -> Result<ReceiverStream<ModelEvent>> {
+            let events = self
+                .streams
+                .lock()
+                .expect("streams lock should be available")
+                .pop_front()
+                .ok_or_else(|| anyhow!("no more scripted model streams"))?;
+            let (sender, receiver) = mpsc::channel(8);
+            for event in events {
+                sender
+                    .send(event)
+                    .await
+                    .expect("model event receiver should stay open");
+            }
+            drop(sender);
+            Ok(ReceiverStream::new(receiver))
+        }
+    }
 
     #[test]
     fn prompt_from_args_joins_all_cli_words() {
@@ -2068,14 +2880,18 @@ mod tests {
                     source: SelfUpdateSource::FeatureRequest,
                     mode: SelfUpdateMode::Plan,
                     include_swe_smoke: false,
+                    external_swe_bench: None,
                     rollback_policy: SelfUpdateRollbackPolicy::PreviewOnly,
                     commit_policy: SelfUpdateCommitPolicy::NoCommit,
                     candidate_commands: Vec::new(),
                     changelog_path: None,
+                    max_candidate_attempts: 0,
                     idle_seconds: 0,
                     idle_min_seconds: 0,
                     idle_runs_in_window: 0,
                     idle_max_runs_per_window: 0,
+                    idle_watch_interval_seconds: 0,
+                    idle_watch_max_ticks: None,
                 },
                 max_model_iterations: None,
                 output_format: OutputFormat::Json,
@@ -2145,6 +2961,8 @@ mod tests {
                 "1",
                 "--self-update-candidate-command",
                 "sh apply.sh",
+                "--self-update-max-candidate-attempts",
+                "2",
                 "--self-update-rollback-on-reject",
                 "--json",
                 "tool",
@@ -2165,6 +2983,7 @@ mod tests {
             args.self_update.candidate_commands,
             vec!["sh apply.sh".to_owned()]
         );
+        assert_eq!(args.self_update.max_candidate_attempts, 2);
         assert_eq!(
             args.self_update.rollback_policy,
             SelfUpdateRollbackPolicy::Execute
@@ -2172,6 +2991,55 @@ mod tests {
         assert_eq!(args.output_format, OutputFormat::Json);
         assert_eq!(args.prompt, "tool failed");
         validate_cli_args(&args).expect("idle check run args should validate");
+    }
+
+    #[test]
+    fn parse_cli_args_accepts_idle_watch_policy() {
+        let args = parse_cli_args(
+            [
+                "--self-update-idle-watch",
+                "--self-update-idle-watch-interval=5",
+                "--self-update-idle-watch-max-ticks",
+                "2",
+                "--self-update-idle-min-seconds=1",
+                "--self-update-candidate-command",
+                "sh apply.sh",
+                "tool",
+                "failed",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("args should parse");
+
+        assert_eq!(args.self_update.source, SelfUpdateSource::History);
+        assert_eq!(args.self_update.mode, SelfUpdateMode::IdleWatch);
+        assert_eq!(args.self_update.idle_watch_interval_seconds, 5);
+        assert_eq!(args.self_update.idle_watch_max_ticks, Some(2));
+        assert_eq!(args.self_update.idle_min_seconds, 1);
+        assert_eq!(args.self_update.candidate_commands, vec!["sh apply.sh"]);
+        validate_cli_args(&args).expect("idle watch args should validate");
+    }
+
+    #[test]
+    fn idle_watch_state_accumulates_idle_and_counts_started_updates() {
+        let mut state = super::IdleWatchState {
+            observed_idle_seconds: 10,
+            runs_started_in_window: 1,
+        };
+
+        assert_eq!(super::next_idle_watch_tick(&mut state, 5), (15, 1));
+        assert_eq!(super::next_idle_watch_tick(&mut state, 5), (20, 1));
+
+        super::record_idle_watch_update_started(&mut state);
+        assert_eq!(
+            state,
+            super::IdleWatchState {
+                observed_idle_seconds: 0,
+                runs_started_in_window: 2,
+            }
+        );
+        assert_eq!(super::next_idle_watch_tick(&mut state, 5), (5, 2));
     }
 
     #[test]
@@ -2192,6 +3060,135 @@ mod tests {
         assert_eq!(args.self_update.mode, SelfUpdateMode::IdleCheck);
         assert!(args.self_update.candidate_commands.is_empty());
         validate_cli_args(&args).expect("idle proposal check should validate");
+    }
+
+    #[test]
+    fn enrich_history_with_request_log_appends_logged_messages() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let request_log = tempdir.path().join("requests.jsonl");
+        fs::write(
+            &request_log,
+            serde_json::json!({
+                "session_id": "s-1",
+                "turn_id": "t-1",
+                "message_count": 2,
+                "messages": [
+                    {"role": "user", "content": "tool failed in sandbox"},
+                    {"role": "assistant", "content": "please inspect history"}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("request log should be written");
+
+        let history = super::enrich_history_with_request_log(
+            Some(request_log),
+            "manual idle note".to_owned(),
+        )
+        .expect("history should enrich");
+
+        assert!(history.contains("manual idle note"));
+        assert!(history.contains("tool failed in sandbox"));
+        assert!(history.contains("please inspect history"));
+    }
+
+    #[tokio::test]
+    async fn idle_check_without_candidate_command_runs_model_self_update_turn() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        write_minimal_sapience_workspace(tempdir.path());
+        init_git_repo(tempdir.path());
+        run_git(tempdir.path(), &["add", "."]);
+        run_git(tempdir.path(), &["commit", "-m", "baseline"]);
+
+        let patch = "*** Begin Patch\n*** Update File: crates/sapience-runtime/src/lib.rs\n@@\n-pub fn marker() -> &'static str { \"before\" }\n+pub fn marker() -> &'static str { \"after\" }\n*** End Patch\n";
+        let mut tools = ToolRegistry::new();
+        register_self_modify_tools(&mut tools);
+        let runtime = Runtime::new_with_options(
+            Box::new(ScriptedModelClient::new(vec![
+                vec![ModelEvent::ToolCallRequested(ToolCall {
+                    id: ToolCallId("idle_self_modify_1".to_owned()),
+                    tool_name: "self_modify".to_owned(),
+                    input: serde_json::json!({
+                        "action": "apply_and_test",
+                        "patch": patch,
+                        "run_tests": true,
+                    }),
+                })],
+                vec![ModelEvent::Completed("patched from idle".to_owned())],
+            ])) as Box<dyn ModelClient>,
+            tools,
+            tempdir.path().to_path_buf(),
+            RuntimeOptions {
+                base_instruction: None,
+                request_log_path: None,
+                max_model_iterations: Some(4),
+            },
+        );
+        let session = runtime.start_session(SessionId("idle-self-update-test".to_owned()));
+
+        let args = parse_cli_args(
+            [
+                "--workspace",
+                tempdir.path().to_str().expect("temp path should be utf-8"),
+                "--self-update-idle-check",
+                "--self-update-idle-seconds=60",
+                "--self-update-idle-min-seconds=1",
+                "--self-update-rollback-on-reject",
+                "用户觉得 runtime tool 失败 不好用",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("idle args should parse");
+        let options = SelfUpdateOrchestratorOptions {
+            run_swe_smoke: false,
+            rollback_on_reject: true,
+            commit_on_accept: false,
+            changelog_path: "docs/idle-self-update.md".into(),
+            attempt_ledger_path: "docs/idle-self-update-attempts.jsonl".into(),
+            verification_override: Some(minimal_verification_pipeline()),
+            ..SelfUpdateOrchestratorOptions::default()
+        };
+
+        let report = Box::pin(run_model_idle_self_update_tick_with_runtime(
+            &args,
+            tempdir.path(),
+            &args.prompt,
+            args.self_update.idle_seconds,
+            args.self_update.idle_runs_in_window,
+            session,
+            options,
+        ))
+        .await
+        .expect("idle model self-update should run");
+
+        assert_eq!(report.status, IdleSelfUpdateTickStatus::Ran);
+        let run_report = report
+            .run_report
+            .as_ref()
+            .expect("idle tick should include run report");
+        assert_eq!(
+            run_report.status,
+            SelfUpdateRunStatus::Accepted,
+            "{run_report:#?}"
+        );
+        assert!(run_report.candidate_update_results.iter().any(|result| {
+            result.label == "model self-update implementation turn" && result.success
+        }));
+        assert!(
+            fs::read_to_string(tempdir.path().join("crates/sapience-runtime/src/lib.rs"))
+                .expect("patched source should be readable")
+                .contains("\"after\"")
+        );
+        assert!(
+            fs::read_to_string(tempdir.path().join("docs/idle-self-update.md"))
+                .expect("changelog should be readable")
+                .contains("model self-update implementation turn")
+        );
+        let ledger =
+            fs::read_to_string(tempdir.path().join("docs/idle-self-update-attempts.jsonl"))
+                .expect("attempt ledger should be readable");
+        assert!(ledger.contains("\"attempt\":1"));
     }
 
     #[test]
@@ -2226,6 +3223,7 @@ mod tests {
                 "sh apply.sh",
                 "--self-update-rollback-on-reject",
                 "--self-update-commit-on-accept",
+                "--self-update-max-candidate-attempts=3",
                 "--self-update-changelog=docs/update.md",
                 "--json",
                 "add",
@@ -2252,6 +3250,7 @@ mod tests {
             args.self_update.commit_policy,
             SelfUpdateCommitPolicy::Commit
         );
+        assert_eq!(args.self_update.max_candidate_attempts, 3);
         assert_eq!(
             args.self_update.changelog_path,
             Some("docs/update.md".into())
@@ -2262,21 +3261,198 @@ mod tests {
     }
 
     #[test]
-    fn validate_cli_args_rejects_self_update_run_without_candidate_commands() {
+    fn parse_cli_args_accepts_self_update_external_swe_bench() {
         let args = parse_cli_args(
-            ["--self-update-run", "add", "runner"]
-                .into_iter()
-                .map(str::to_owned),
+            [
+                "--self-update-run",
+                "--self-update-candidate-command",
+                "sh apply.sh",
+                "--self-update-external-swe-bench-name",
+                "local-swe",
+                "--self-update-external-swe-bench-baseline-command",
+                "sh baseline_swe.sh",
+                "--self-update-external-swe-bench-candidate-command",
+                "sh candidate_swe.sh",
+                "--self-update-external-swe-bench-artifact-dir",
+                ".sapience/swe",
+                "--self-update-external-swe-bench-baseline-report",
+                ".sapience/swe/baseline.json",
+                "--self-update-external-swe-bench-candidate-report",
+                ".sapience/swe/candidate.json",
+                "add",
+                "self",
+                "update",
+                "runner",
+            ]
+            .into_iter()
+            .map(str::to_owned),
         )
         .expect("args should parse");
 
-        let error = validate_cli_args(&args).expect_err("run without candidate should fail");
+        assert_eq!(args.self_update.mode, SelfUpdateMode::RunCycle);
+        assert_eq!(
+            args.self_update.external_swe_bench,
+            Some(super::ExternalSweBenchConfig {
+                name: Some("local-swe".to_owned()),
+                baseline_command: Some("sh baseline_swe.sh".to_owned()),
+                candidate_command: Some("sh candidate_swe.sh".to_owned()),
+                artifact_dir: Some(".sapience/swe".into()),
+                baseline_report_path: Some(".sapience/swe/baseline.json".into()),
+                candidate_report_path: Some(".sapience/swe/candidate.json".into()),
+            })
+        );
+        validate_cli_args(&args).expect("external SWE-bench args should validate");
+        let plan = build_self_update_external_swe_bench(&args)
+            .expect("external SWE-bench plan should build");
+        let official_report = plan
+            .official_report
+            .expect("official report paths should be configured");
+        assert_eq!(
+            official_report.baseline_report_path,
+            PathBuf::from(".sapience/swe/baseline.json")
+        );
+        assert_eq!(
+            official_report.candidate_report_path,
+            PathBuf::from(".sapience/swe/candidate.json")
+        );
+    }
+
+    #[test]
+    fn validate_cli_args_rejects_incomplete_self_update_external_swe_bench() {
+        let args = parse_cli_args(
+            [
+                "--self-update-run",
+                "--self-update-candidate-command",
+                "sh apply.sh",
+                "--self-update-external-swe-bench-name",
+                "local-swe",
+                "add",
+                "self",
+                "update",
+                "runner",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("args should parse");
+
+        let error =
+            validate_cli_args(&args).expect_err("incomplete external SWE-bench should fail");
+        assert!(error.to_string().contains("requires name"));
+    }
+
+    #[test]
+    fn validate_cli_args_rejects_partial_external_swe_bench_report_paths() {
+        let args = parse_cli_args(
+            [
+                "--self-update-run",
+                "--self-update-candidate-command",
+                "sh apply.sh",
+                "--self-update-external-swe-bench-name",
+                "local-swe",
+                "--self-update-external-swe-bench-baseline-command",
+                "sh baseline_swe.sh",
+                "--self-update-external-swe-bench-candidate-command",
+                "sh candidate_swe.sh",
+                "--self-update-external-swe-bench-artifact-dir",
+                ".sapience/swe",
+                "--self-update-external-swe-bench-baseline-report",
+                ".sapience/swe/baseline.json",
+                "add",
+                "self",
+                "update",
+                "runner",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("args should parse");
+
+        let error =
+            validate_cli_args(&args).expect_err("partial official SWE-bench reports should fail");
+        assert!(error.to_string().contains("requires both"));
+    }
+
+    #[test]
+    fn validate_cli_args_rejects_zero_self_update_attempts() {
+        let error = parse_cli_args(
+            [
+                "--self-update-run",
+                "--self-update-candidate-command",
+                "sh apply.sh",
+                "--self-update-max-candidate-attempts=0",
+                "add",
+                "runner",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect_err("zero attempts should fail during parsing");
 
         assert!(
             error
                 .to_string()
-                .contains("--self-update-run requires at least one")
+                .contains("--self-update-max-candidate-attempts must be greater than 0")
         );
+    }
+
+    #[test]
+    fn validate_cli_args_rejects_self_update_attempts_without_candidate_run() {
+        let args = parse_cli_args(
+            [
+                "--self-update-plan",
+                "--self-update-max-candidate-attempts=2",
+                "add",
+                "runner",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("args should parse");
+
+        let error =
+            validate_cli_args(&args).expect_err("attempt count should require candidate run");
+
+        assert!(
+            error
+                .to_string()
+                .contains("--self-update-max-candidate-attempts requires --self-update-run")
+        );
+    }
+
+    #[test]
+    fn validate_cli_args_allows_self_update_run_without_candidate_commands() {
+        let args = parse_cli_args(
+            [
+                "--self-update-run",
+                "--self-update-rollback-on-reject",
+                "--self-update-commit-on-accept",
+                "--self-update-max-candidate-attempts=2",
+                "--self-update-changelog=docs/model-update.md",
+                "add",
+                "runner",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("args should parse");
+
+        assert_eq!(args.self_update.mode, SelfUpdateMode::RunCycle);
+        assert!(args.self_update.candidate_commands.is_empty());
+        assert_eq!(
+            args.self_update.rollback_policy,
+            SelfUpdateRollbackPolicy::Execute
+        );
+        assert_eq!(
+            args.self_update.commit_policy,
+            SelfUpdateCommitPolicy::Commit
+        );
+        assert_eq!(args.self_update.max_candidate_attempts, 2);
+        assert_eq!(
+            args.self_update.changelog_path,
+            Some("docs/model-update.md".into())
+        );
+        validate_cli_args(&args).expect("run without candidate command should use model turn");
     }
 
     #[test]
@@ -2938,6 +4114,123 @@ mod tests {
         );
     }
 
+    fn write_minimal_sapience_workspace(root: &std::path::Path) {
+        fs::create_dir_all(root.join("crates/sapience-runtime/src"))
+            .expect("runtime source dir should be created");
+        fs::create_dir_all(root.join(".cargo")).expect("cargo config dir should be created");
+        fs::write(
+            root.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = \"target\"\n",
+        )
+        .expect("cargo config should be written");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/sapience-runtime\"]\nresolver = \"3\"\n",
+        )
+        .expect("workspace manifest should be written");
+        fs::write(
+            root.join("crates/sapience-runtime/Cargo.toml"),
+            "[package]\nname = \"sapience-runtime-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .expect("runtime manifest should be written");
+        fs::write(
+            root.join("crates/sapience-runtime/src/lib.rs"),
+            "pub fn marker() -> &'static str { \"before\" }\n",
+        )
+        .expect("runtime source should be written");
+        write_script(root.join("baseline_score.sh"), "printf 'score=1\\n'\n");
+        write_script(root.join("candidate_score.sh"), "printf 'score=2\\n'\n");
+        write_script(root.join("swe_smoke_score.sh"), "printf 'score=2\\n'\n");
+        write_script(
+            root.join("external_swe.sh"),
+            "if [ \"$1\" = baseline ]; then printf 'score=1\\n'; else printf 'score=2\\n'; fi\n",
+        );
+        write_official_swe_bench_report(root.join("baseline-official.json"), 2, 2, 1);
+        write_official_swe_bench_report(root.join("candidate-official.json"), 2, 2, 2);
+        make_executable(&root.join("baseline_score.sh"));
+        make_executable(&root.join("candidate_score.sh"));
+        make_executable(&root.join("swe_smoke_score.sh"));
+        make_executable(&root.join("external_swe.sh"));
+    }
+
+    fn minimal_verification_pipeline() -> VerificationPipeline {
+        VerificationPipeline {
+            baseline_commands: vec![CommandPlan::exec(
+                "baseline SWE score",
+                "sh baseline_score.sh",
+                30_000,
+            )],
+            candidate_commands: vec![CommandPlan::exec(
+                "candidate SWE score",
+                "sh candidate_score.sh",
+                30_000,
+            )],
+            swe_smoke_command: CommandPlan::exec(
+                "candidate SWE smoke benchmark",
+                "sh swe_smoke_score.sh",
+                30_000,
+            ),
+            external_swe_bench: Some(
+                ExternalSweBenchHarnessPlan::new(
+                    "local swe bench",
+                    CommandPlan::exec(
+                        "external SWE-bench baseline",
+                        "sh external_swe.sh baseline",
+                        30_000,
+                    ),
+                    CommandPlan::exec(
+                        "external SWE-bench candidate",
+                        "sh external_swe.sh candidate",
+                        30_000,
+                    ),
+                )
+                .with_official_report_paths(
+                    "baseline-official.json".into(),
+                    "candidate-official.json".into(),
+                ),
+            ),
+            acceptance_rule: "candidate must keep verification passing".to_owned(),
+        }
+    }
+
+    fn write_official_swe_bench_report(
+        path: impl AsRef<std::path::Path>,
+        submitted_instances: usize,
+        completed_instances: usize,
+        resolved_instances: usize,
+    ) {
+        let report = serde_json::json!({
+            "total_instances": submitted_instances,
+            "submitted_instances": submitted_instances,
+            "completed_instances": completed_instances,
+            "resolved_instances": resolved_instances,
+            "unresolved_instances": submitted_instances.saturating_sub(resolved_instances),
+            "empty_patch_instances": 0,
+            "error_instances": submitted_instances.saturating_sub(completed_instances),
+            "schema_version": 2,
+        });
+        let text = serde_json::to_string_pretty(&report).expect("report should encode");
+        fs::write(path, text).expect("official SWE-bench report should be written");
+    }
+
+    fn write_script(path: impl AsRef<std::path::Path>, content: &str) {
+        fs::write(path, content).expect("script should be written");
+    }
+
+    #[cfg(unix)]
+    fn make_executable(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = fs::metadata(path)
+            .expect("script should exist")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("script should be executable");
+    }
+
+    #[cfg(not(unix))]
+    fn make_executable(_path: &std::path::Path) {}
+
     #[test]
     fn parse_repl_action_recognizes_commands() {
         assert_eq!(parse_repl_action(""), ReplAction::Empty);
@@ -2997,7 +4290,6 @@ mod tests {
                 "search_text",
                 "apply_patch",
                 "exec_command",
-                "write_stdin",
                 "self_modify"
             ]
         );
@@ -3025,8 +4317,38 @@ mod tests {
                 "list_files",
                 "edit",
                 "exec_command",
-                "write_stdin",
                 "self_modify"
+            ]
+        );
+    }
+
+    #[test]
+    fn sandbox_binary_helpers_accept_env_style_overrides() {
+        assert_eq!(
+            binary_from_override_or_name(Some("/nix/store/git/bin/git"), "git"),
+            "/nix/store/git/bin/git"
+        );
+        assert_eq!(binary_from_override_or_name(Some("  "), "git"), "git");
+        assert_eq!(binary_from_override_or_name(None, "env"), "env");
+    }
+
+    #[test]
+    fn git_sandbox_command_uses_pinned_env_and_git_binaries() {
+        let command = git_sandbox_command_with_binaries(
+            &["status", "--short"],
+            Some(&[("GIT_INDEX_FILE", "/tmp/index")]),
+            Some("/nix/store/coreutils/bin/env"),
+            Some("/nix/store/git/bin/git"),
+        );
+
+        assert_eq!(
+            command,
+            vec![
+                "/nix/store/coreutils/bin/env",
+                "GIT_INDEX_FILE=/tmp/index",
+                "/nix/store/git/bin/git",
+                "status",
+                "--short"
             ]
         );
     }
