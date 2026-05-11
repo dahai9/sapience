@@ -250,9 +250,6 @@ impl ProcessStore {
             .ok_or_else(|| anyhow!("unknown session: {session_id}"))?;
         entry.bytes_reported += bytes.len();
 
-        let text = super::shell::strip_osc_sequences(&text);
-        let text = super::shell::strip_ansi_sequences(&text);
-
         let display = if truncated {
             format!("{text}\n[output may be truncated]")
         } else {

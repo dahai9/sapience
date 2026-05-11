@@ -3,12 +3,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 
+use crate::sandbox::SandboxRunner;
 use crate::shared::{relative_display_path, resolve_workspace_path, workspace_root};
 use crate::{Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec};
 
@@ -52,7 +52,7 @@ enum SelfModifyAction {
     ApplyAndTest {
         /// Codex-style patch text.
         patch: String,
-        /// Whether to run `cargo test --workspace` after applying.
+        /// Whether to run `cargo test --workspace` after applying. Must be true.
         #[serde(default = "default_true")]
         run_tests: bool,
     },
@@ -108,7 +108,7 @@ impl Tool for SelfModifyTool {
                     },
                     "run_tests": {
                         "type": "boolean",
-                        "description": "Whether to run tests after applying. Defaults to true."
+                        "description": "Whether to run tests after applying. Defaults to true and cannot be false for self-updates."
                     }
                 },
                 "required": ["action"],
@@ -256,6 +256,9 @@ fn apply_and_test(ctx: &ToolContext, patch: &str, run_tests: bool) -> Result<Too
     if patch.trim().is_empty() {
         bail!("self_modify patch must not be empty");
     }
+    if !run_tests {
+        bail!("self_modify apply_and_test must run tests for self-updates");
+    }
 
     let target_paths = patch_target_paths(patch)?;
     let validation_output =
@@ -290,20 +293,6 @@ fn apply_and_test(ctx: &ToolContext, patch: &str, run_tests: bool) -> Result<Too
                 "applied": true,
                 "compiled": false,
                 "rolled_back": true,
-            }),
-        });
-    }
-
-    if !run_tests {
-        return Ok(ToolResult {
-            success: true,
-            output_text: format!(
-                "patch applied and compiles successfully (tests skipped)\n{validation_output}"
-            ),
-            metadata: serde_json::json!({
-                "applied": true,
-                "compiled": true,
-                "tests_run": false,
             }),
         });
     }
@@ -569,26 +558,27 @@ fn apply_patch_text(ctx: &ToolContext, patch: &str) -> Result<()> {
 
 /// Runs a command in the given directory and returns stdout+stderr.
 fn run_command(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .map_err(|error| anyhow!("failed to run {program}: {error}"))?;
+    let mut command_argv = vec![program.to_owned()];
+    command_argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    let output = SandboxRunner::strict(dir)?.run_argv(&command_argv, dir, 600_000)?;
+    let combined = format!("{}{}", output.stdout, output.stderr);
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{stdout}{stderr}");
-
-    if output.status.success() {
+    if output.success {
         Ok(combined)
     } else {
         bail!(
             "{program} {} exited with {}: {}",
             args.join(" "),
-            output
-                .status
-                .code()
-                .map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+            output.exit_code.map_or_else(
+                || {
+                    if output.timed_out {
+                        "timeout".to_owned()
+                    } else {
+                        "signal".to_owned()
+                    }
+                },
+                |c| c.to_string()
+            ),
             combined
         )
     }
@@ -728,5 +718,24 @@ mod tests {
             .expect_err("empty patch should fail");
 
         assert!(error.to_string().contains("must not be empty"));
+    }
+
+    #[tokio::test]
+    async fn apply_and_test_rejects_skipping_tests() {
+        let tempdir = tempdir().expect("tempdir should be created");
+
+        let error = SelfModifyTool
+            .invoke(
+                context(tempdir.path()),
+                serde_json::json!({
+                    "action": "apply_and_test",
+                    "patch": "*** Begin Patch\n*** Add File: crates/sapience-runtime/src/new.rs\n+pub fn new() {}\n*** End Patch\n",
+                    "run_tests": false,
+                }),
+            )
+            .await
+            .expect_err("self-updates must not skip tests");
+
+        assert!(error.to_string().contains("must run tests"));
     }
 }

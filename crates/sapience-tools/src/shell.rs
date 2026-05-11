@@ -1,17 +1,15 @@
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use tokio::process::Command;
-use tokio::time::timeout;
 
+use crate::sandbox::{SandboxRunner, executable_from_env_or_path};
 use crate::shared::{relative_display_path, resolve_workspace_path, workspace_root};
 use crate::{MAX_OUTPUT_BYTES, Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
+const SHELL_ENV: &str = "SAPIENCE_SHELL";
 
 /// Executes a non-interactive shell command inside the workspace.
 #[derive(Debug, Default)]
@@ -25,10 +23,10 @@ struct ExecCommandInput {
     workdir: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
-    /// If set, read more output from an existing session instead of starting a new command.
+    /// Deprecated: interactive sessions are disabled until a PTY sandbox backend exists.
     #[serde(default)]
     session_id: Option<String>,
-    /// If set, start an interactive PTY session and return after this many ms.
+    /// Deprecated: interactive sessions are disabled until a PTY sandbox backend exists.
     #[serde(default)]
     yield_time_ms: Option<u64>,
 }
@@ -36,99 +34,6 @@ struct ExecCommandInput {
 /// Registers shell command execution tools.
 pub fn register_shell_tools(registry: &mut ToolRegistry) {
     registry.register(ExecCommandTool);
-    registry.register(WriteStdinTool);
-}
-
-/// Sends input to an interactive shell session and returns the output.
-#[derive(Debug, Default)]
-pub struct WriteStdinTool;
-
-#[derive(Debug, serde::Deserialize)]
-struct WriteStdinInput {
-    session_id: String,
-    input: String,
-    #[serde(default)]
-    yield_time_ms: Option<u64>,
-}
-
-#[async_trait]
-impl Tool for WriteStdinTool {
-    fn name(&self) -> &'static str {
-        "write_stdin"
-    }
-
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.name(),
-            description: "Write input to an interactive shell session and return the output. Use exec_command with yield_time_ms first to start a session.",
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "session_id": {
-                        "type": "string",
-                        "description": "The session ID returned by exec_command.",
-                    },
-                    "input": {
-                        "type": "string",
-                        "description": "Text to write to the session's stdin. A newline is appended automatically if not present.",
-                    },
-                    "yield_time_ms": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 60000,
-                        "description": "How long to wait (ms) for output after writing. Defaults to 2000.",
-                    }
-                },
-                "required": ["session_id", "input"],
-                "additionalProperties": false
-            }),
-        }
-    }
-
-    async fn invoke(&self, ctx: ToolContext, input: serde_json::Value) -> Result<ToolResult> {
-        let input: WriteStdinInput = serde_json::from_value(input)
-            .map_err(|error| anyhow!("invalid write_stdin input: {error}"))?;
-
-        if input.session_id.trim().is_empty() {
-            bail!("write_stdin session_id must not be empty");
-        }
-
-        let yield_ms = input.yield_time_ms.unwrap_or(2_000).min(60_000);
-
-        let write_ctx = ctx.clone();
-        let write_session_id = input.session_id.clone();
-        let write_input = input.input.clone();
-        tokio::task::spawn_blocking(move || {
-            write_ctx
-                .process_store()?
-                .write_input(&write_session_id, &write_input)
-        })
-        .await
-        .map_err(|error| anyhow!("write_stdin blocking task failed: {error}"))??;
-
-        tokio::time::sleep(Duration::from_millis(yield_ms)).await;
-
-        let (text, still_running, exit_code) =
-            ctx.process_store()?.read_output(&input.session_id)?;
-        let success = exit_code.is_none_or(|code| code == 0);
-
-        Ok(ToolResult {
-            success,
-            output_text: if text.is_empty() && !still_running {
-                format!(
-                    "session {} exited with no additional output",
-                    input.session_id
-                )
-            } else {
-                text
-            },
-            metadata: serde_json::json!({
-                "session_id": input.session_id,
-                "still_running": still_running,
-                "exit_code": exit_code,
-            }),
-        })
-    }
 }
 
 #[async_trait]
@@ -140,7 +45,7 @@ impl Tool for ExecCommandTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.name(),
-            description: "Run a shell command inside the workspace. Without yield_time_ms, runs to completion (non-interactive). With yield_time_ms, starts a PTY-backed interactive session and returns a session_id for follow-up input via write_stdin.",
+            description: "Run a non-interactive shell command inside the workspace through the shared sandbox runner.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -160,13 +65,13 @@ impl Tool for ExecCommandTool {
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "An existing session ID to read more output from. Mutually exclusive with cmd.",
+                        "description": "Deprecated. Interactive sessions are disabled until Sapience has a sandboxed PTY backend.",
                     },
                     "yield_time_ms": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 60000,
-                        "description": "How long to wait (ms) before returning partial output from a PTY session. Omit for non-interactive mode.",
+                        "description": "Deprecated. Interactive sessions are disabled until Sapience has a sandboxed PTY backend.",
                     }
                 },
                 "additionalProperties": false
@@ -178,26 +83,10 @@ impl Tool for ExecCommandTool {
         let input: ExecCommandInput = serde_json::from_value(input)
             .map_err(|error| anyhow!("invalid exec_command input: {error}"))?;
 
-        // Path A: read more output from an existing session.
-        if let Some(session_id) = &input.session_id {
-            if !input.cmd.is_empty() {
-                bail!("session_id and cmd are mutually exclusive");
-            }
-            let (text, still_running, exit_code) = ctx.process_store()?.read_output(session_id)?;
-            let success = exit_code.is_none_or(|code| code == 0);
-            return Ok(ToolResult {
-                success,
-                output_text: if text.is_empty() && !still_running {
-                    format!("session {session_id} exited with no additional output")
-                } else {
-                    text
-                },
-                metadata: serde_json::json!({
-                    "session_id": session_id,
-                    "still_running": still_running,
-                    "exit_code": exit_code,
-                }),
-            });
+        if input.session_id.is_some() || input.yield_time_ms.is_some() {
+            bail!(
+                "interactive PTY sessions are disabled until a sandboxed PTY backend is implemented"
+            );
         }
 
         if input.cmd.trim().is_empty() {
@@ -207,40 +96,20 @@ impl Tool for ExecCommandTool {
         let (workdir, relative_workdir) = resolve_workdir(&ctx, input.workdir.as_deref())?;
         let workdir_display = relative_display_path(&relative_workdir);
 
-        // Path B: start an interactive PTY session.
-        if let Some(yield_ms) = input.yield_time_ms {
-            let session_id = ctx
-                .process_store()?
-                .spawn(&input.cmd, &workdir.to_string_lossy())?;
-
-            let yield_duration = Duration::from_millis(yield_ms.min(60_000));
-            tokio::time::sleep(yield_duration).await;
-
-            let (text, still_running, exit_code) = ctx.process_store()?.read_output(&session_id)?;
-            let success = exit_code.is_none_or(|code| code == 0);
-            return Ok(ToolResult {
-                success,
-                output_text: if text.is_empty() && still_running {
-                    format!("session {session_id} started, waiting for output...")
-                } else {
-                    text
-                },
-                metadata: serde_json::json!({
-                    "cmd": input.cmd,
-                    "workdir": workdir_display,
-                    "session_id": session_id,
-                    "still_running": still_running,
-                    "exit_code": exit_code,
-                }),
-            });
-        }
-
-        // Path C: one-shot non-interactive execution (original behavior).
-        run_oneshot(&input.cmd, &workdir, &workdir_display, input.timeout_ms).await
+        // One-shot non-interactive execution through the shared sandbox boundary.
+        run_oneshot(
+            &ctx,
+            &input.cmd,
+            &workdir,
+            &workdir_display,
+            input.timeout_ms,
+        )
+        .await
     }
 }
 
 async fn run_oneshot(
+    ctx: &ToolContext,
     cmd: &str,
     workdir: &Path,
     workdir_display: &str,
@@ -251,52 +120,43 @@ async fn run_oneshot(
         bail!("exec_command timeout_ms must be between 1 and {MAX_TIMEOUT_MS}");
     }
 
-    let mut command = shell_command(cmd);
-    command
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    let argv = shell_argv(cmd);
+    let runner = SandboxRunner::strict(workspace_root(ctx)?)?;
+    let result = tokio::task::spawn_blocking({
+        let runner = runner.clone();
+        let workdir = workdir.to_path_buf();
+        move || runner.run_argv(&argv, &workdir, timeout_ms)
+    })
+    .await
+    .map_err(|error| anyhow!("sandbox command task failed: {error}"))??;
 
-    let result = match timeout(Duration::from_millis(timeout_ms), command.output()).await {
-        Ok(output) => output?,
-        Err(_) => {
-            return Ok(ToolResult {
-                success: false,
-                output_text: format!("command timed out after {timeout_ms} ms"),
-                metadata: serde_json::json!({
-                    "cmd": cmd,
-                    "workdir": workdir_display,
-                    "timeout_ms": timeout_ms,
-                    "timed_out": true,
-                    "exit_code": null,
-                    "stdout": "",
-                    "stderr": "",
-                    "truncated": false,
-                }),
-            });
-        }
-    };
-
-    let stdout = strip_osc_sequences(&String::from_utf8_lossy(&result.stdout));
-    let stderr = strip_osc_sequences(&String::from_utf8_lossy(&result.stderr));
+    let stdout = strip_osc_sequences(&result.stdout);
+    let stderr = strip_osc_sequences(&result.stderr);
     let (stdout, stdout_truncated) = truncate_output(stdout);
     let (stderr, stderr_truncated) = truncate_output(stderr);
-    let output_text = render_output(&stdout, &stderr, result.status.code());
+    let output_text = if result.timed_out {
+        format!("command timed out after {timeout_ms} ms")
+    } else {
+        render_output(&stdout, &stderr, result.exit_code)
+    };
 
     Ok(ToolResult {
-        success: result.status.success(),
+        success: result.success,
         output_text,
         metadata: serde_json::json!({
             "cmd": cmd,
             "workdir": workdir_display,
             "timeout_ms": timeout_ms,
-            "timed_out": false,
-            "exit_code": result.status.code(),
+            "timed_out": result.timed_out,
+            "exit_code": result.exit_code,
             "stdout": stdout,
             "stderr": stderr,
-            "truncated": stdout_truncated || stderr_truncated,
+            "truncated": stdout_truncated || stderr_truncated || result.truncated,
+            "sandbox": {
+                "workspace_write": result.sandbox_policy.workspace_write,
+                "network_disabled": result.sandbox_policy.network_disabled,
+                "backend": result.sandbox_backend.as_str(),
+            },
         }),
     })
 }
@@ -322,19 +182,17 @@ fn ensure_directory(path: &Path, relative_path: &Path) -> Result<()> {
     }
 }
 
-fn shell_command(cmd: &str) -> Command {
+fn shell_argv(cmd: &str) -> Vec<String> {
     #[cfg(windows)]
     {
-        let mut command = Command::new("cmd");
-        command.arg("/C").arg(cmd);
-        command
+        vec!["cmd".to_owned(), "/C".to_owned(), cmd.to_owned()]
     }
 
     #[cfg(not(windows))]
     {
-        let mut command = Command::new("/bin/sh");
-        command.arg("-lc").arg(cmd);
-        command
+        let shell = executable_from_env_or_path(SHELL_ENV, "sh")
+            .map_or_else(|| "sh".to_owned(), |path| path.display().to_string());
+        vec![shell, "-lc".to_owned(), cmd.to_owned()]
     }
 }
 
@@ -373,44 +231,6 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
         index += 1;
     }
     index
-}
-
-#[allow(clippy::while_let_on_iterator)]
-pub fn strip_ansi_sequences(text: &str) -> String {
-    let mut cleaned = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            // CSI sequences: ESC [ ... final_byte
-            if chars.peek().is_some_and(|next| *next == '[') {
-                chars.next();
-                while let Some(csi_ch) = chars.next() {
-                    if csi_ch.is_ascii_alphabetic() || csi_ch == '@' || csi_ch == '`' {
-                        break;
-                    }
-                }
-                continue;
-            }
-            // OSC sequences: ESC ] ... BEL or ESC ] ... ESC \
-            if chars.peek().is_some_and(|next| *next == ']') {
-                chars.next();
-                while let Some(osc_ch) = chars.next() {
-                    if osc_ch == '\u{7}' {
-                        break;
-                    }
-                    if osc_ch == '\u{1b}' && chars.peek().is_some_and(|next| *next == '\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-                continue;
-            }
-        }
-        cleaned.push(ch);
-    }
-
-    cleaned
 }
 
 #[allow(clippy::while_let_on_iterator)]
@@ -472,6 +292,19 @@ mod tests {
         ToolContext::new(root.to_path_buf())
     }
 
+    #[test]
+    fn exec_command_schema_exposes_direct_properties() {
+        let spec = ExecCommandTool.spec();
+        let properties = spec
+            .input_schema
+            .get("properties")
+            .expect("schema should expose properties");
+
+        assert!(properties.get("cmd").is_some());
+        assert!(properties.get("workdir").is_some());
+        assert!(properties.get("properties").is_none());
+    }
+
     #[tokio::test]
     async fn exec_command_runs_in_workspace_root_by_default() {
         let tempdir = tempdir().expect("tempdir should be created");
@@ -490,6 +323,12 @@ mod tests {
         assert!(result.output_text.contains("present"));
         assert_eq!(result.metadata["workdir"], ".");
         assert_eq!(result.metadata["exit_code"], 0);
+        assert_eq!(result.metadata["sandbox"]["workspace_write"], true);
+        assert_eq!(result.metadata["sandbox"]["network_disabled"], true);
+        assert!(
+            result.metadata["sandbox"]["backend"] == "bubblewrap"
+                || result.metadata["sandbox"]["backend"] == "local-workspace"
+        );
     }
 
     #[tokio::test]
@@ -547,6 +386,21 @@ mod tests {
             .expect_err("outside workdir should be rejected");
 
         assert!(error.to_string().contains("escapes workspace root"));
+    }
+
+    #[tokio::test]
+    async fn exec_command_rejects_interactive_sessions_until_sandboxed_pty_exists() {
+        let tempdir = tempdir().expect("tempdir should be created");
+
+        let error = ExecCommandTool
+            .invoke(
+                context(tempdir.path()),
+                serde_json::json!({ "cmd": "cat", "yield_time_ms": 1 }),
+            )
+            .await
+            .expect_err("interactive sessions should be disabled");
+
+        assert!(error.to_string().contains("sandboxed PTY backend"));
     }
 
     #[tokio::test]
