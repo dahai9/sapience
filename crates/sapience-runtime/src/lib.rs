@@ -4,6 +4,7 @@ mod context;
 pub mod history_analyzer;
 pub mod self_update;
 
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -20,6 +21,8 @@ use sapience_tools::{ToolContext, ToolRegistry};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+
+use crate::self_update::GoalPlan;
 
 pub use context::{ContextManager, DefaultContextManager, PromptBundle};
 
@@ -100,6 +103,12 @@ where
         )
     }
 
+    /// Returns the configured request log path, if any.
+    #[must_use]
+    pub fn request_log_path(&self) -> Option<PathBuf> {
+        self.request_log_path.clone()
+    }
+
     /// Runs a single turn and returns a stream of runtime events.
     pub fn run_turn(
         &self,
@@ -126,6 +135,8 @@ where
             tool_registry: Arc::clone(&self.tool_registry),
             workspace_root: self.workspace_root.clone(),
             base_instruction: self.base_instruction.clone(),
+            goal_plan: None,
+            self_update_prompt: None,
             session_id,
             turn_id,
             input,
@@ -244,6 +255,24 @@ where
         Ok(())
     }
 
+    /// Updates the active goal plan used to enrich future prompts.
+    pub fn set_goal_plan(&self, goal_plan: Option<GoalPlan>) -> Result<()> {
+        self.state
+            .lock()
+            .map_err(|_| anyhow!("runtime session state is poisoned"))?
+            .goal_plan = goal_plan;
+        Ok(())
+    }
+
+    /// Updates the implementation prompt used to execute the active self-update plan.
+    pub fn set_self_update_prompt(&self, prompt: Option<String>) -> Result<()> {
+        self.state
+            .lock()
+            .map_err(|_| anyhow!("runtime session state is poisoned"))?
+            .self_update_prompt = prompt;
+        Ok(())
+    }
+
     /// Runs one turn using the session's persisted conversation state.
     pub fn run_turn(&self, input: UserInput) -> Result<ReceiverStream<TurnEvent>> {
         Ok(self.run_turn_controlled(input)?.into_events())
@@ -255,14 +284,19 @@ where
             "turn-{}",
             self.next_turn_ordinal.fetch_add(1, Ordering::Relaxed)
         ));
-        let (conversation_messages, tool_context) = {
+        let (conversation_messages, tool_context, goal_plan, self_update_prompt) = {
             let state = self
                 .state
                 .lock()
                 .map_err(|_| anyhow!("runtime session state is poisoned"))?;
             let mut conversation_messages = state.conversation_messages.clone();
             conversation_messages.push(ModelMessage::User(input.prompt.clone()));
-            (conversation_messages, state.tool_context.clone())
+            (
+                conversation_messages,
+                state.tool_context.clone(),
+                state.goal_plan.clone(),
+                state.self_update_prompt.clone(),
+            )
         };
 
         let (sender, receiver) = mpsc::channel(32);
@@ -271,6 +305,8 @@ where
             tool_registry: Arc::clone(&self.tool_registry),
             workspace_root: self.workspace_root.clone(),
             base_instruction: self.base_instruction.clone(),
+            goal_plan,
+            self_update_prompt,
             session_id: self.session_id.clone(),
             turn_id,
             input,
@@ -289,6 +325,8 @@ where
 struct RuntimeSessionState {
     conversation_messages: Vec<ModelMessage>,
     tool_context: ToolContext,
+    goal_plan: Option<GoalPlan>,
+    self_update_prompt: Option<String>,
 }
 
 impl RuntimeSessionState {
@@ -296,6 +334,8 @@ impl RuntimeSessionState {
         Self {
             conversation_messages: Vec::new(),
             tool_context: ToolContext::new(workspace_root),
+            goal_plan: None,
+            self_update_prompt: None,
         }
     }
 }
@@ -324,6 +364,8 @@ struct ActiveTurnInit<M> {
     tool_registry: Arc<ToolRegistry>,
     workspace_root: PathBuf,
     base_instruction: String,
+    goal_plan: Option<GoalPlan>,
+    self_update_prompt: Option<String>,
     session_id: SessionId,
     turn_id: TurnId,
     input: UserInput,
@@ -352,7 +394,11 @@ where
             .collect();
         let context_manager = DefaultContextManager::with_base_instruction(
             init.workspace_root,
-            init.base_instruction,
+            self_update_aware_base_instruction(
+                &init.base_instruction,
+                init.goal_plan.as_ref(),
+                init.self_update_prompt.as_deref(),
+            ),
         );
 
         Self {
@@ -650,6 +696,46 @@ fn append_request_log(
     Ok(())
 }
 
+fn self_update_aware_base_instruction(
+    base_instruction: &str,
+    goal_plan: Option<&GoalPlan>,
+    self_update_prompt: Option<&str>,
+) -> String {
+    if goal_plan.is_none() && self_update_prompt.is_none() {
+        return base_instruction.to_owned();
+    }
+
+    let mut instruction = base_instruction.to_owned();
+    if let Some(goal_plan) = goal_plan {
+        instruction.push_str("\n\nActive goals from the current self-update plan:\n");
+        for goal in &goal_plan.active_goals {
+            let _ = writeln!(
+                instruction,
+                "- [{}] {:?}: {}",
+                goal.id, goal.priority, goal.description
+            );
+        }
+        instruction.push_str(
+            "\nSelf-update execution guidance:\n\
+             - When an active goal requires changing Sapience source, inspect the relevant modules and use the `self_modify` tool to validate or apply patches inside Sapience source directories.\n\
+             - Preserve the verification gates from the current self-update plan: baseline comparison, candidate checks, SWE smoke non-regression, changelog traceability, and rollback on regression.\n",
+        );
+        if !goal_plan.next_steps.is_empty() {
+            instruction.push_str("\nNext steps:\n");
+            for step in &goal_plan.next_steps {
+                let _ = writeln!(instruction, "- {step}");
+            }
+        }
+        let _ = writeln!(instruction, "\nGoal rationale: {}", goal_plan.rationale);
+    }
+    if let Some(prompt) = self_update_prompt.filter(|prompt| !prompt.trim().is_empty()) {
+        instruction.push_str("\nActive self-update implementation task:\n");
+        instruction.push_str(prompt.trim());
+        instruction.push('\n');
+    }
+    instruction
+}
+
 fn model_message_to_log_value(message: &ModelMessage) -> serde_json::Value {
     match message {
         ModelMessage::System(content) => serde_json::json!({
@@ -684,18 +770,22 @@ fn model_message_to_log_value(message: &ModelMessage) -> serde_json::Value {
 mod tests {
     use std::collections::VecDeque;
     use std::fs;
+    use std::path::Path;
     use std::sync::Mutex;
 
     use anyhow::{Result, anyhow};
     use async_trait::async_trait;
     use sapience_model::{ModelClient, ModelEvent, ModelMessage, ModelRequest};
     use sapience_protocol::{SessionId, ToolCall, ToolCallId, TurnEvent, UserInput};
-    use sapience_tools::{ReadFileTool, ToolRegistry};
+    use sapience_tools::{ReadFileTool, ToolRegistry, register_self_modify_tools};
     use tempfile::tempdir;
     use tokio::sync::mpsc;
     use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
-    use crate::{Runtime, RuntimeOptions};
+    use crate::{
+        Runtime, RuntimeOptions,
+        self_update::{GoalItem, GoalPlan, GoalPriority, GoalStatus},
+    };
 
     #[derive(Debug)]
     struct ScriptedModelClient {
@@ -891,6 +981,145 @@ mod tests {
             requests[1].messages.as_slice(),
             [ModelMessage::System(_), ModelMessage::User(prompt)] if prompt == "second question"
         ));
+    }
+
+    #[tokio::test]
+    async fn runtime_session_injects_goal_plan_into_future_prompts() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let runtime = Runtime::new(
+            ScriptedModelClient::new(vec![vec![ModelEvent::Completed("done".to_owned())]]),
+            ToolRegistry::new(),
+            tempdir.path().to_path_buf(),
+        );
+        let session = runtime.start_session(SessionId("local-session".to_owned()));
+        session
+            .set_goal_plan(Some(GoalPlan {
+                active_goals: vec![GoalItem {
+                    id: "goal-1".to_owned(),
+                    description: "Reduce flaky tool handling".to_owned(),
+                    priority: GoalPriority::Required,
+                    status: GoalStatus::Active,
+                }],
+                retained_goals: Vec::new(),
+                retired_goals: Vec::new(),
+                rationale: "focus the next turn on the current self-update plan".to_owned(),
+                next_steps: vec!["inspect the flaky tool path".to_owned()],
+            }))
+            .expect("goal plan should be set");
+
+        let _ = collect_session_events(&session, "inspect the repo").await;
+
+        let requests = runtime.model_client.requests();
+        assert_eq!(requests.len(), 1);
+        match &requests[0].messages[0] {
+            ModelMessage::System(text) => {
+                assert!(text.contains("Active goals from the current self-update plan:"));
+                assert!(text.contains("Reduce flaky tool handling"));
+                assert!(text.contains("Self-update execution guidance:"));
+                assert!(text.contains("use the `self_modify` tool"));
+                assert!(text.contains("SWE smoke non-regression"));
+                assert!(text.contains("Next steps:"));
+                assert!(text.contains("inspect the flaky tool path"));
+                assert!(text.contains("Goal rationale:"));
+            }
+            other => panic!("expected system message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_session_clear_drops_goal_plan_context() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let runtime = Runtime::new(
+            ScriptedModelClient::new(vec![vec![ModelEvent::Completed("done".to_owned())]]),
+            ToolRegistry::new(),
+            tempdir.path().to_path_buf(),
+        );
+        let session = runtime.start_session(SessionId("local-session".to_owned()));
+        session
+            .set_goal_plan(Some(GoalPlan {
+                active_goals: vec![GoalItem {
+                    id: "goal-1".to_owned(),
+                    description: "Reduce flaky tool handling".to_owned(),
+                    priority: GoalPriority::Required,
+                    status: GoalStatus::Active,
+                }],
+                retained_goals: Vec::new(),
+                retired_goals: Vec::new(),
+                rationale: "focus the next turn on the current self-update plan".to_owned(),
+                next_steps: Vec::new(),
+            }))
+            .expect("goal plan should be set");
+        session.clear().expect("session should clear");
+
+        let _ = collect_session_events(&session, "inspect the repo").await;
+
+        let requests = runtime.model_client.requests();
+        assert_eq!(requests.len(), 1);
+        match &requests[0].messages[0] {
+            ModelMessage::System(text) => {
+                assert!(!text.contains("Active goals from the current self-update plan:"));
+                assert!(!text.contains("Reduce flaky tool handling"));
+            }
+            other => panic!("expected system message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_session_injects_self_update_prompt_into_future_prompts() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let runtime = Runtime::new(
+            ScriptedModelClient::new(vec![vec![ModelEvent::Completed("done".to_owned())]]),
+            ToolRegistry::new(),
+            tempdir.path().to_path_buf(),
+        );
+        let session = runtime.start_session(SessionId("local-session".to_owned()));
+        session
+            .set_self_update_prompt(Some(
+                "# Execute Sapience Self Update\nUse `self_modify` to patch runtime.".to_owned(),
+            ))
+            .expect("implementation prompt should be set");
+
+        let _ = collect_session_events(&session, "continue the update").await;
+
+        let requests = runtime.model_client.requests();
+        assert_eq!(requests.len(), 1);
+        match &requests[0].messages[0] {
+            ModelMessage::System(text) => {
+                assert!(text.contains("Active self-update implementation task:"));
+                assert!(text.contains("# Execute Sapience Self Update"));
+                assert!(text.contains("Use `self_modify` to patch runtime."));
+            }
+            other => panic!("expected system message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_session_clear_drops_self_update_prompt_context() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let runtime = Runtime::new(
+            ScriptedModelClient::new(vec![vec![ModelEvent::Completed("done".to_owned())]]),
+            ToolRegistry::new(),
+            tempdir.path().to_path_buf(),
+        );
+        let session = runtime.start_session(SessionId("local-session".to_owned()));
+        session
+            .set_self_update_prompt(Some(
+                "# Execute Sapience Self Update\nUse `self_modify` to patch runtime.".to_owned(),
+            ))
+            .expect("implementation prompt should be set");
+        session.clear().expect("session should clear");
+
+        let _ = collect_session_events(&session, "continue the update").await;
+
+        let requests = runtime.model_client.requests();
+        assert_eq!(requests.len(), 1);
+        match &requests[0].messages[0] {
+            ModelMessage::System(text) => {
+                assert!(!text.contains("Active self-update implementation task:"));
+                assert!(!text.contains("# Execute Sapience Self Update"));
+            }
+            other => panic!("expected system message, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1330,6 +1559,79 @@ mod tests {
                 Err(anyhow!("simulated provider failure"))
             }
         }
+    }
+
+    #[tokio::test]
+    async fn runtime_self_update_prompt_can_drive_self_modify_patch() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        write_minimal_sapience_workspace(tempdir.path());
+
+        let patch = "*** Begin Patch\n*** Update File: crates/sapience-runtime/src/lib.rs\n@@\n-pub fn marker() -> &'static str { \"before\" }\n+pub fn marker() -> &'static str { \"after\" }\n*** End Patch\n";
+        let model = ScriptedModelClient::new(vec![
+            vec![ModelEvent::ToolCallRequested(ToolCall {
+                id: ToolCallId("call_self_modify_1".to_owned()),
+                tool_name: "self_modify".to_owned(),
+                input: serde_json::json!({
+                    "action": "apply_and_test",
+                    "patch": patch,
+                    "run_tests": true,
+                }),
+            })],
+            vec![ModelEvent::Completed("patched".to_owned())],
+        ]);
+        let mut tools = ToolRegistry::new();
+        register_self_modify_tools(&mut tools);
+        let runtime = Runtime::new(model, tools, tempdir.path().to_path_buf());
+        let session = runtime.start_session(SessionId("self-update-cycle".to_owned()));
+        session
+            .set_self_update_prompt(Some(
+                "Use `self_modify` to patch Sapience source.".to_owned(),
+            ))
+            .expect("self-update prompt should be set");
+
+        let events = collect_session_events(&session, "implement the active self-update").await;
+
+        assert!(
+            matches!(events.last(), Some(TurnEvent::TurnCompleted { output, .. }) if output == "patched")
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            TurnEvent::ToolCallFinished { result, .. }
+                if result.tool_name == "self_modify"
+                    && result.success
+                    && result.metadata["tests_passed"] == true
+        )));
+        assert!(
+            fs::read_to_string(tempdir.path().join("crates/sapience-runtime/src/lib.rs"))
+                .expect("patched file should be readable")
+                .contains("\"after\"")
+        );
+    }
+
+    fn write_minimal_sapience_workspace(root: &Path) {
+        fs::create_dir_all(root.join("crates/sapience-runtime/src"))
+            .expect("runtime source dir should be created");
+        fs::create_dir_all(root.join(".cargo")).expect("cargo config dir should be created");
+        fs::write(
+            root.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = \"target\"\n",
+        )
+        .expect("cargo config should be written");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/sapience-runtime\"]\nresolver = \"3\"\n",
+        )
+        .expect("workspace manifest should be written");
+        fs::write(
+            root.join("crates/sapience-runtime/Cargo.toml"),
+            "[package]\nname = \"sapience-runtime-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .expect("runtime manifest should be written");
+        fs::write(
+            root.join("crates/sapience-runtime/src/lib.rs"),
+            "pub fn marker() -> &'static str { \"before\" }\n",
+        )
+        .expect("runtime source file should be written");
     }
 
     #[tokio::test]

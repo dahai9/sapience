@@ -76,5 +76,6 @@ cargo test --manifest-path "$repo/Cargo.toml"
 test -s "$prediction"
 
 echo "SWE smoke completed."
+echo "score=1"
 echo "Events: $events"
 echo "Prediction: $prediction"

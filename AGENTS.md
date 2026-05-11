@@ -60,6 +60,9 @@ When the gate semantics change, keep baseline verification and SWE smoke separat
 the candidate verification path should not reuse the smoke command as a regular
 verification step, and tests should cover both ordinary score regression and SWE
 smoke regression.
+When documenting self-update flags, state clearly whether a flag affects reporting
+only or affects accept/reject behavior, and keep README examples aligned with that
+split.
 
 Avoid mutating global process environment in tests when you can pass dependencies explicitly. Be patient with Rust builds and test runs; a slow compile is normal and not a reason to interrupt the command.
 
