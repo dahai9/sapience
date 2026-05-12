@@ -63,6 +63,14 @@ smoke regression.
 When documenting self-update flags, state clearly whether a flag affects reporting
 only or affects accept/reject behavior, and keep README examples aligned with that
 split.
+Keep `crates/sapience-runtime/src/self_update.rs` focused on implementation and
+move broad self-update coverage into `crates/sapience-runtime/src/self_update_test.rs`
+when the test surface grows. The `self_modify` tool must stay sandboxed, validate
+patches before apply, and require tests after apply; do not rely on interactive
+PTY shell flows for self-update paths.
+If an external SWE-bench harness is configured, prefer official aggregate report
+paths for the gate and record the harness artifacts, changelog, and attempt ledger
+alongside the run.
 
 Avoid mutating global process environment in tests when you can pass dependencies explicitly. Be patient with Rust builds and test runs; a slow compile is normal and not a reason to interrupt the command.
 
