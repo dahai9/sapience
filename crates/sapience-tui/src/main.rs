@@ -291,6 +291,15 @@ async fn run_tui(terminal: &mut Tui, args: Args) -> Result<()> {
     let mut active_self_update_task: Option<TuiSelfUpdateTask> = None;
     let mut next_self_update_task_id = 1u64;
 
+    maybe_start_tui_auto_idle_watch(
+        &mut app,
+        &runtime,
+        &workspace_root,
+        &mut active_self_update_task,
+        &mut next_self_update_task_id,
+        &self_update_config,
+    );
+
     terminal.draw(|frame| render::draw(frame, &app))?;
 
     while let Some(tui_event) = event_rx.recv().await {
@@ -1152,8 +1161,12 @@ fn maybe_start_tui_auto_idle_watch(
     next_self_update_task_id: &mut u64,
     self_update_config: &config::SelfUpdateFileConfig,
 ) {
-    if !should_auto_start_tui_idle_watch(app, self_update_config, active_self_update_task.is_some())
-    {
+    if !should_auto_start_tui_idle_watch(
+        app,
+        self_update_config,
+        runtime.request_log_path(),
+        active_self_update_task.is_some(),
+    ) {
         return;
     }
     start_tui_self_update_idle_watch(
@@ -1170,12 +1183,15 @@ fn maybe_start_tui_auto_idle_watch(
 fn should_auto_start_tui_idle_watch(
     app: &App,
     self_update_config: &config::SelfUpdateFileConfig,
+    request_log_path: Option<PathBuf>,
     has_active_self_update_task: bool,
 ) -> bool {
     self_update_config.auto_idle_watch
         && matches!(app.state, AppState::Idle)
         && !has_active_self_update_task
-        && !tui_history_text(app).trim().is_empty()
+        && !tui_self_update_history(app, request_log_path)
+            .trim()
+            .is_empty()
 }
 
 async fn run_tui_idle_watch_step(
@@ -2330,6 +2346,7 @@ mod tests {
         assert!(!should_auto_start_tui_idle_watch(
             &app,
             &enabled_config,
+            None,
             false
         ));
 
@@ -2345,11 +2362,13 @@ mod tests {
         assert!(should_auto_start_tui_idle_watch(
             &app,
             &enabled_config,
+            None,
             false
         ));
         assert!(!should_auto_start_tui_idle_watch(
             &app,
             &enabled_config,
+            None,
             true
         ));
 
@@ -2357,6 +2376,7 @@ mod tests {
         assert!(!should_auto_start_tui_idle_watch(
             &app,
             &disabled_config,
+            None,
             false
         ));
     }
