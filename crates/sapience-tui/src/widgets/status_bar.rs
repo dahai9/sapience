@@ -36,7 +36,13 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         _ => String::new(),
     };
 
-    let left = format!(" sapience {spinner} {state_label}{tool_info} ");
+    let self_update_info = if matches!(app.self_update.phase, crate::app::SelfUpdatePhase::Idle) {
+        String::new()
+    } else {
+        format!(" | self-update {}", app.self_update.phase.label())
+    };
+
+    let left = format!(" sapience {spinner} {state_label}{tool_info}{self_update_info} ");
 
     let turn_count = app
         .messages

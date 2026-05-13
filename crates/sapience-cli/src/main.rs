@@ -411,6 +411,14 @@ fn parse_self_update_value_flag(
         )?);
         return Ok(true);
     }
+    parse_self_update_external_swe_bench_value_flag(arg, args, self_update)
+}
+
+fn parse_self_update_external_swe_bench_value_flag(
+    arg: &str,
+    args: &mut impl Iterator<Item = String>,
+    self_update: &mut SelfUpdateCli,
+) -> Result<bool> {
     if let Some(value) = parse_value_flag(arg, "--self-update-external-swe-bench-name", args)? {
         self_update
             .external_swe_bench
@@ -801,7 +809,7 @@ async fn run_self_update_command(args: &CliArgs) -> Result<()> {
     };
 
     if matches!(args.self_update.mode, SelfUpdateMode::RunCycle) {
-        return run_self_update_cycle(args, workspace_root, trimmed_request).await;
+        return Box::pin(run_self_update_cycle(args, workspace_root, trimmed_request)).await;
     }
 
     if matches!(args.self_update.mode, SelfUpdateMode::ExecuteVerification) {
@@ -858,7 +866,7 @@ async fn run_self_update_cycle(
 ) -> Result<()> {
     let candidate_commands = build_self_update_candidate_commands(args);
     if candidate_commands.is_empty() {
-        return run_model_self_update_cycle(args, workspace_root, request).await;
+        return Box::pin(run_model_self_update_cycle(args, workspace_root, request)).await;
     }
 
     let changelog_path = args
@@ -2091,7 +2099,7 @@ fn run_idle_self_update(
     request_log_path: Option<PathBuf>,
     history_lines: &[String],
 ) -> Result<IdleSelfUpdateTickReport> {
-    let history_text = enrich_history_with_request_log(request_log_path, history_lines.join("\n"))?;
+    let history_text = enrich_history_with_request_log(request_log_path, history_lines.join("\n"));
     let scheduler =
         IdleSelfUpdateScheduler::for_workspace(workspace_root, IdleSelfUpdatePolicy::default())?;
     let tick = IdleSelfUpdateTick {
@@ -2108,7 +2116,7 @@ fn run_self_update_from_repl(
     request_log_path: Option<PathBuf>,
     history_lines: &[String],
 ) -> Result<IdleSelfUpdateTickReport> {
-    let history_text = enrich_history_with_request_log(request_log_path, history_lines.join("\n"))?;
+    let history_text = enrich_history_with_request_log(request_log_path, history_lines.join("\n"));
     let scheduler =
         IdleSelfUpdateScheduler::for_workspace(workspace_root, IdleSelfUpdatePolicy::default())?;
     let tick = IdleSelfUpdateTick {
@@ -2123,12 +2131,12 @@ fn run_self_update_from_repl(
 fn enrich_history_with_request_log(
     request_log_path: Option<PathBuf>,
     history_text: String,
-) -> Result<String> {
+) -> String {
     let Some(request_log_path) = request_log_path else {
-        return Ok(history_text);
+        return history_text;
     };
     let Ok(request_log_text) = fs::read_to_string(&request_log_path) else {
-        return Ok(history_text);
+        return history_text;
     };
 
     let mut extracted_lines = Vec::new();
@@ -2161,7 +2169,7 @@ fn enrich_history_with_request_log(
     }
 
     if extracted_lines.is_empty() {
-        return Ok(history_text);
+        return history_text;
     }
 
     let mut combined = history_text;
@@ -2169,7 +2177,7 @@ fn enrich_history_with_request_log(
         combined.push('\n');
     }
     combined.push_str(&extracted_lines.join("\n"));
-    Ok(combined)
+    combined
 }
 
 async fn run_idle_candidate_turn(

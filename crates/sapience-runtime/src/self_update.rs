@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::history_analyzer::analyze_history_text;
 
 const DEFAULT_SWE_SMOKE_COMMAND: &str = "just swe-smoke";
-const DEFAULT_CHANGELOG_PATH: &str = "docs/self-update-changelog.md";
-const DEFAULT_ATTEMPT_LEDGER_PATH: &str = "docs/self-update-attempts.jsonl";
+/// Default workspace-relative changelog path for self-update runs.
+pub const DEFAULT_CHANGELOG_PATH: &str = "docs/self-update-changelog.md";
+/// Default workspace-relative append-only attempt ledger path for self-update runs.
+pub const DEFAULT_ATTEMPT_LEDGER_PATH: &str = "docs/self-update-attempts.jsonl";
 const DEFAULT_HARNESS_ARTIFACT_DIR: &str = ".sapience/self-update/swe-bench";
 const GIT_ENV: &str = "SAPIENCE_GIT";
 const CARGO_ENV: &str = "SAPIENCE_CARGO";
@@ -846,9 +848,12 @@ struct RunChangelogInput<'a> {
 
 #[derive(Clone, Debug, Deserialize)]
 struct OfficialSweBenchReport {
-    submitted_instances: usize,
-    completed_instances: usize,
-    resolved_instances: usize,
+    #[serde(rename = "submitted_instances")]
+    submitted: usize,
+    #[serde(rename = "completed_instances")]
+    completed: usize,
+    #[serde(rename = "resolved_instances")]
+    resolved: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1692,27 +1697,31 @@ impl SelfUpdateExecutor {
                 path.display()
             )
         })?;
-        let submitted = report.submitted_instances;
+        let submitted = report.submitted;
         if submitted == 0 {
             bail!(
                 "official SWE-bench report {} has no submitted instances",
                 path.display()
             );
         }
-        if report.completed_instances < report.resolved_instances {
+        if report.completed < report.resolved {
             bail!(
                 "official SWE-bench report {} resolved more instances than completed",
                 path.display()
             );
         }
-        if report.resolved_instances > submitted {
+        if report.resolved > submitted {
             bail!(
                 "official SWE-bench report {} resolved more instances than submitted",
                 path.display()
             );
         }
+        let resolved_score = u32::try_from(report.resolved)
+            .context("official SWE-bench resolved instance count is too large to score")?;
+        let submitted_score = u32::try_from(submitted)
+            .context("official SWE-bench submitted instance count is too large to score")?;
         Ok(OfficialSweBenchScore {
-            score: report.resolved_instances as f64 / submitted as f64,
+            score: f64::from(resolved_score) / f64::from(submitted_score),
             path: relative_or_display(&path, &self.workspace_root),
         })
     }

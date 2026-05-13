@@ -153,8 +153,7 @@ fn enrich_history_with_request_log_appends_logged_messages() {
     )
     .expect("request log should be written");
 
-    let history = enrich_history_with_request_log(Some(request_log), "manual idle note".to_owned())
-        .expect("history should enrich");
+    let history = enrich_history_with_request_log(Some(request_log), "manual idle note".to_owned());
 
     assert!(history.contains("manual idle note"));
     assert!(history.contains("tool failed in sandbox"));

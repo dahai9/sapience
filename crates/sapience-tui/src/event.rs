@@ -1,9 +1,28 @@
 //! Bridge between async runtime events and synchronous TUI event loop.
 
 use sapience_protocol::TurnEvent;
+use sapience_runtime::self_update::{
+    IdleSelfUpdateTickReport, SelfUpdateExecutionReport, SelfUpdateOrchestratorReport,
+    UpdateProposal,
+};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_stream::StreamExt;
+
+/// Result payload from a background self-update task.
+pub enum SelfUpdateTaskOutcome {
+    /// Verification-only task completed.
+    Verification {
+        /// Proposal that was verified.
+        proposal: Box<UpdateProposal>,
+        /// Verification report.
+        report: Box<SelfUpdateExecutionReport>,
+    },
+    /// Full self-update run completed.
+    Run(Box<SelfUpdateOrchestratorReport>),
+    /// Idle watch stopped without an error.
+    IdleWatchStopped,
+}
 
 /// Events consumed by the TUI event loop.
 pub enum TuiEvent {
@@ -22,6 +41,22 @@ pub enum TuiEvent {
     TurnStreamClosed {
         /// Forwarder id that closed.
         forwarder_id: u64,
+    },
+    /// A background self-update task finished.
+    SelfUpdateTaskFinished {
+        /// Task id that produced this event.
+        task_id: u64,
+        /// Task result or formatted error message.
+        outcome: Box<Result<SelfUpdateTaskOutcome, String>>,
+    },
+    /// A background idle watch tick completed.
+    SelfUpdateIdleTick {
+        /// Task id that produced this event.
+        task_id: u64,
+        /// Tick ordinal within the watch.
+        tick: u32,
+        /// Idle scheduler report.
+        report: Box<IdleSelfUpdateTickReport>,
     },
 }
 

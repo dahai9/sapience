@@ -3,12 +3,16 @@
 use std::time::{Duration, Instant};
 
 use sapience_protocol::{ToolCallResult, TurnEvent};
+use sapience_runtime::self_update::{
+    GoalPlan, IdleSelfUpdateTickReport, IdleSelfUpdateTickStatus, SelfUpdateExecutionReport,
+    SelfUpdateOrchestratorReport, SelfUpdateOrchestratorStatus, UpdateProposal,
+};
 use tokio::sync::mpsc;
 
 use crate::event::TuiEvent;
 
 const MAX_INPUT_HISTORY: usize = 100;
-const HELP_NOTICE: &str = "Commands: /help, /clear, /quit\nInput: Enter sends, Alt-Enter adds a line, Up/Down history\nEditing: Ctrl-A/E move, Ctrl-U/K clear, Backspace/Delete edit\nRuntime: Ctrl-C or Esc interrupts a running turn\nScroll: mouse wheel or PageUp/PageDown";
+const HELP_NOTICE: &str = "Commands: /help, /clear, /quit, /self-update plan|run|verify|status|cancel|idle-check|idle-watch|idle-stop|changelog|attempts|swe-bench, /settings self-update, /goals\nInput: Enter sends, Alt-Enter adds a line, Up/Down history\nEditing: Ctrl-A/E move, Ctrl-U/K clear, Backspace/Delete edit\nRuntime: Ctrl-C or Esc interrupts a running turn\nScroll: mouse wheel or PageUp/PageDown";
 
 /// Application state machine.
 #[derive(Debug)]
@@ -49,6 +53,91 @@ pub enum MessageRole {
     ToolCall { name: String },
     /// Tool call result.
     ToolResult { name: String, success: bool },
+}
+
+/// User-visible phase of the TUI self-update workflow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelfUpdatePhase {
+    /// No proposal has been created yet.
+    Idle,
+    /// A proposal and goal plan are ready.
+    Planned,
+    /// A background model candidate run is active.
+    Running,
+    /// A verification-only task is active.
+    Verifying,
+    /// Verification-only task finished.
+    Verified,
+    /// Idle watch is polling conversation history for update signals.
+    IdleWatching,
+    /// Full run accepted the candidate.
+    Accepted,
+    /// Full run rejected the candidate.
+    Rejected,
+    /// User requested cancellation.
+    Cancelled,
+    /// Task failed before producing a report.
+    Failed,
+}
+
+impl SelfUpdatePhase {
+    /// Compact label for the status bar and status notice.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Planned => "planned",
+            Self::Running => "running",
+            Self::Verifying => "verifying",
+            Self::Verified => "verified",
+            Self::IdleWatching => "idle-watch",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// TUI-local self-update state.
+#[derive(Debug)]
+pub struct SelfUpdateViewState {
+    /// Current workflow phase.
+    pub phase: SelfUpdatePhase,
+    /// Latest proposal generated from TUI history.
+    pub proposal: Option<UpdateProposal>,
+    /// Latest goal plan surfaced to the user.
+    pub goal_plan: Option<GoalPlan>,
+    /// Latest verification-only report.
+    pub verification_report: Option<SelfUpdateExecutionReport>,
+    /// Latest full run report.
+    pub run_report: Option<SelfUpdateOrchestratorReport>,
+    /// Latest idle scheduler report.
+    pub idle_report: Option<IdleSelfUpdateTickReport>,
+    /// Number of idle watch ticks observed.
+    pub idle_watch_ticks: u32,
+    /// Active background task id.
+    pub active_task_id: Option<u64>,
+    /// Last task error.
+    pub last_error: Option<String>,
+}
+
+impl SelfUpdateViewState {
+    /// Creates an empty self-update view state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            phase: SelfUpdatePhase::Idle,
+            proposal: None,
+            goal_plan: None,
+            verification_report: None,
+            run_report: None,
+            idle_report: None,
+            idle_watch_ticks: 0,
+            active_task_id: None,
+            last_error: None,
+        }
+    }
 }
 
 /// An active tool call being tracked.
@@ -99,6 +188,10 @@ pub struct App {
     pub error_message: Option<String>,
     /// Name of the currently running tool, if any.
     pub active_tool_name: Option<String>,
+    /// Current self-update goal plan surfaced in the TUI.
+    pub current_goal_plan: Option<GoalPlan>,
+    /// Self-update workflow state surfaced in the TUI.
+    pub self_update: SelfUpdateViewState,
 }
 
 impl App {
@@ -122,6 +215,8 @@ impl App {
             notice_message: None,
             error_message: None,
             active_tool_name: None,
+            current_goal_plan: None,
+            self_update: SelfUpdateViewState::new(),
         }
     }
 
@@ -272,6 +367,8 @@ impl App {
         self.auto_scroll = true;
         self.error_message = None;
         self.notice_message = Some("Session cleared".to_owned());
+        self.current_goal_plan = None;
+        self.self_update = SelfUpdateViewState::new();
     }
 
     /// Shows TUI help without changing conversation state.
@@ -280,6 +377,153 @@ impl App {
         self.notice_message = Some(HELP_NOTICE.to_owned());
         self.scroll_offset = 0;
         self.auto_scroll = true;
+    }
+
+    /// Shows a non-error notice without changing conversation state.
+    pub fn show_notice(&mut self, notice: impl Into<String>) {
+        self.error_message = None;
+        self.notice_message = Some(notice.into());
+        self.scroll_offset = 0;
+        self.auto_scroll = true;
+    }
+
+    /// Stores a full self-update proposal and displays its status.
+    pub fn set_self_update_proposal(&mut self, proposal: UpdateProposal) {
+        self.current_goal_plan = Some(proposal.goal_plan.clone());
+        self.self_update.phase = SelfUpdatePhase::Planned;
+        self.self_update.goal_plan = Some(proposal.goal_plan.clone());
+        self.self_update.proposal = Some(proposal);
+        self.self_update.verification_report = None;
+        self.self_update.run_report = None;
+        self.self_update.idle_report = None;
+        self.self_update.active_task_id = None;
+        self.self_update.last_error = None;
+        self.show_self_update_status();
+    }
+
+    /// Marks a background self-update run as active.
+    pub fn mark_self_update_running(&mut self, task_id: u64) {
+        self.self_update.phase = SelfUpdatePhase::Running;
+        self.self_update.active_task_id = Some(task_id);
+        self.self_update.last_error = None;
+        self.show_self_update_status();
+    }
+
+    /// Marks a background verification task as active.
+    pub fn mark_self_update_verifying(&mut self, task_id: u64) {
+        self.self_update.phase = SelfUpdatePhase::Verifying;
+        self.self_update.active_task_id = Some(task_id);
+        self.self_update.last_error = None;
+        self.show_self_update_status();
+    }
+
+    /// Marks a background idle watch as active.
+    pub fn mark_self_update_idle_watching(&mut self, task_id: u64) {
+        self.self_update.phase = SelfUpdatePhase::IdleWatching;
+        self.self_update.active_task_id = Some(task_id);
+        self.self_update.idle_watch_ticks = 0;
+        self.self_update.last_error = None;
+        self.show_self_update_status();
+    }
+
+    /// Marks the active self-update task as cancel-requested.
+    pub fn mark_self_update_cancelled(&mut self) {
+        self.self_update.phase = SelfUpdatePhase::Cancelled;
+        self.self_update.active_task_id = None;
+        self.self_update.last_error = Some("Cancellation requested".to_owned());
+        self.show_self_update_status();
+    }
+
+    /// Stores a verification-only report and displays it.
+    pub fn set_self_update_verification_report(
+        &mut self,
+        proposal: UpdateProposal,
+        report: SelfUpdateExecutionReport,
+    ) {
+        self.current_goal_plan = Some(proposal.goal_plan.clone());
+        self.self_update.phase = SelfUpdatePhase::Verified;
+        self.self_update.goal_plan = Some(proposal.goal_plan.clone());
+        self.self_update.proposal = Some(proposal);
+        self.self_update.verification_report = Some(report);
+        self.self_update.active_task_id = None;
+        self.self_update.last_error = None;
+        self.show_self_update_status();
+    }
+
+    /// Stores a full run report and displays it.
+    pub fn set_self_update_run_report(&mut self, report: SelfUpdateOrchestratorReport) {
+        if let Some(run_report) = &report.run_report {
+            self.current_goal_plan = Some(run_report.proposal.goal_plan.clone());
+            self.self_update.goal_plan = Some(run_report.proposal.goal_plan.clone());
+            self.self_update.proposal = Some(run_report.proposal.clone());
+        } else if let Some(proposal) = &report.analysis.proposal {
+            self.current_goal_plan = Some(proposal.goal_plan.clone());
+            self.self_update.goal_plan = Some(proposal.goal_plan.clone());
+            self.self_update.proposal = Some(proposal.clone());
+        }
+        self.self_update.phase = match report.status {
+            SelfUpdateOrchestratorStatus::Accepted => SelfUpdatePhase::Accepted,
+            SelfUpdateOrchestratorStatus::Rejected | SelfUpdateOrchestratorStatus::NoSignals => {
+                SelfUpdatePhase::Rejected
+            }
+            SelfUpdateOrchestratorStatus::Failed => SelfUpdatePhase::Failed,
+            SelfUpdateOrchestratorStatus::ProposedOnly => SelfUpdatePhase::Planned,
+        };
+        self.self_update.verification_report = report
+            .run_report
+            .as_ref()
+            .map(|run| run.verification_report.clone());
+        self.self_update.run_report = Some(report);
+        self.self_update.active_task_id = None;
+        self.self_update.last_error = None;
+        self.show_self_update_status();
+    }
+
+    /// Stores a self-update task error and displays it.
+    pub fn set_self_update_failed(&mut self, error: impl Into<String>) {
+        self.self_update.phase = SelfUpdatePhase::Failed;
+        self.self_update.active_task_id = None;
+        self.self_update.last_error = Some(error.into());
+        self.show_self_update_status();
+    }
+
+    /// Stores the latest idle tick report and displays it.
+    pub fn set_self_update_idle_report(&mut self, tick: u32, report: IdleSelfUpdateTickReport) {
+        if let Some(proposal) = &report.proposal {
+            self.current_goal_plan = Some(proposal.goal_plan.clone());
+            self.self_update.goal_plan = Some(proposal.goal_plan.clone());
+            self.self_update.proposal = Some(proposal.clone());
+        }
+        self.self_update.phase = if report.status == IdleSelfUpdateTickStatus::Proposed
+            && self.self_update.active_task_id.is_none()
+        {
+            SelfUpdatePhase::Planned
+        } else {
+            SelfUpdatePhase::IdleWatching
+        };
+        self.self_update.idle_watch_ticks = tick;
+        self.self_update.idle_report = Some(report);
+        self.self_update.last_error = None;
+        self.show_self_update_status();
+    }
+
+    /// Shows the current goal plan if one has been generated.
+    pub fn show_goals(&mut self) {
+        let Some(goal_plan) = self
+            .self_update
+            .goal_plan
+            .as_ref()
+            .or(self.current_goal_plan.as_ref())
+        else {
+            self.show_notice("No active goal plan. Run /self-update after a conversation signal.");
+            return;
+        };
+        self.show_notice(render_goal_plan_notice("Current goal plan", goal_plan));
+    }
+
+    /// Shows the current self-update workflow status.
+    pub fn show_self_update_status(&mut self) {
+        self.show_notice(render_self_update_status(&self.self_update));
     }
 
     /// Records a submitted prompt for later keyboard recall.
@@ -464,6 +708,150 @@ impl App {
     }
 }
 
+fn render_goal_plan_notice(title: &str, goal_plan: &GoalPlan) -> String {
+    let mut lines = vec![title.to_owned()];
+    append_goal_plan_summary(&mut lines, goal_plan);
+    lines.join("\n")
+}
+
+fn render_self_update_status(state: &SelfUpdateViewState) -> String {
+    let mut lines = vec![format!("Self-update: {}", state.phase.label())];
+    if let Some(task_id) = state.active_task_id {
+        lines.push(format!("Task: #{task_id}"));
+    }
+    if let Some(error) = &state.last_error {
+        lines.push(format!("Last error: {error}"));
+    }
+    if state.idle_watch_ticks > 0 {
+        lines.push(format!("Idle watch ticks: {}", state.idle_watch_ticks));
+    }
+    if let Some(proposal) = &state.proposal {
+        lines.push(format!("Proposal: {} ({})", proposal.title, proposal.id));
+        lines.push(format!("Kind: {:?}", proposal.kind));
+        if !proposal.target_modules.is_empty() {
+            lines.push(format!(
+                "Targets: {}",
+                proposal
+                    .target_modules
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !proposal.implementation_steps.is_empty() {
+            lines.push("Implementation steps:".to_owned());
+            lines.extend(
+                proposal
+                    .implementation_steps
+                    .iter()
+                    .take(4)
+                    .map(|step| format!("- {step}")),
+            );
+        }
+    }
+    if let Some(goal_plan) = &state.goal_plan {
+        append_goal_plan_summary(&mut lines, goal_plan);
+    }
+    if let Some(report) = &state.verification_report {
+        append_execution_report_summary(&mut lines, report);
+    }
+    if let Some(report) = &state.idle_report {
+        lines.push(format!(
+            "Idle tick: {:?} - {}",
+            report.status, report.summary
+        ));
+        if !report.skipped_reasons.is_empty() {
+            lines.push(format!("Idle skip reasons: {:?}", report.skipped_reasons));
+        }
+    }
+    if let Some(report) = &state.run_report {
+        append_run_report_summary(&mut lines, report);
+    }
+    lines.join("\n")
+}
+
+fn append_goal_plan_summary(lines: &mut Vec<String>, goal_plan: &GoalPlan) {
+    lines.push(format!("Rationale: {}", goal_plan.rationale));
+    if !goal_plan.active_goals.is_empty() {
+        lines.push("Active goals:".to_owned());
+        lines.extend(goal_plan.active_goals.iter().take(5).map(|goal| {
+            format!(
+                "- [{:?}] [{:?}] {}",
+                goal.priority, goal.status, goal.description
+            )
+        }));
+    }
+    if !goal_plan.next_steps.is_empty() {
+        lines.push("Next steps:".to_owned());
+        lines.extend(
+            goal_plan
+                .next_steps
+                .iter()
+                .take(5)
+                .map(|step| format!("- {step}")),
+        );
+    }
+}
+
+fn append_execution_report_summary(lines: &mut Vec<String>, report: &SelfUpdateExecutionReport) {
+    lines.push(format!("Verification: {}", report.summary));
+    lines.push(format!(
+        "Comparison: accepted={} reason={}",
+        report.comparison.accepted, report.comparison.reason
+    ));
+    lines.push(format!(
+        "SWE-bench gate: evaluated={} accepted={} baseline={:?} candidate={:?}",
+        report.swe_bench_gate.evaluated,
+        report.swe_bench_gate.accepted,
+        report.swe_bench_gate.baseline_score,
+        report.swe_bench_gate.candidate_score
+    ));
+    lines.push(format!(
+        "Commands: baseline={} candidate={} rollback-preview={}",
+        report.baseline_results.len(),
+        report.candidate_results.len(),
+        report.rollback_preview.len()
+    ));
+}
+
+fn append_run_report_summary(lines: &mut Vec<String>, report: &SelfUpdateOrchestratorReport) {
+    lines.push(format!("Run: {:?} - {}", report.status, report.summary));
+    lines.push(format!(
+        "Attempts: {}/{}",
+        report.attempt_count, report.max_candidate_attempts
+    ));
+    if let Some(run_report) = &report.run_report {
+        lines.push(format!(
+            "Runner: {:?} - {}",
+            run_report.status, run_report.summary
+        ));
+        if let Some(changelog_path) = &run_report.git_trace.changelog_path {
+            lines.push(format!("Changelog: {changelog_path}"));
+        }
+        if let Some(commit) = &run_report.git_trace.accepted_commit {
+            lines.push(format!("Accepted commit: {commit}"));
+        } else {
+            lines.push("Accepted commit: none".to_owned());
+        }
+        lines.push(format!(
+            "Rollback commands: {} | Commit commands: {}",
+            run_report.rollback_results.len(),
+            run_report.commit_results.len()
+        ));
+    }
+    if !report.attempts.is_empty() {
+        lines.push("Recent attempts:".to_owned());
+        lines.extend(report.attempts.iter().rev().take(3).map(|attempt| {
+            format!(
+                "- #{}/{} {:?}: {}",
+                attempt.attempt, report.max_candidate_attempts, attempt.status, attempt.summary
+            )
+        }));
+    }
+}
+
 fn attach_tool_elapsed_metadata(result: &mut ToolCallResult, elapsed: Duration) {
     let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     if let Some(metadata) = result.metadata.as_object_mut() {
@@ -480,6 +868,8 @@ fn attach_tool_elapsed_metadata(result: &mut ToolCallResult, elapsed: Duration) 
 mod tests {
     use sapience_protocol::{ToolCall, ToolCallId, ToolCallResult, TurnEvent, TurnId};
     use tokio::sync::mpsc;
+
+    use sapience_runtime::self_update::{GoalItem, GoalPlan, GoalPriority, GoalStatus};
 
     use super::{App, AppState, ChatMessage, MessageRole};
 
@@ -774,5 +1164,36 @@ mod tests {
         );
         assert!(app.error_message.is_none());
         assert!(app.auto_scroll);
+    }
+
+    #[test]
+    fn show_goals_renders_current_self_update_plan() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut app = App::new(tx);
+
+        let goal_plan = GoalPlan {
+            active_goals: vec![GoalItem {
+                id: "goal-1".to_owned(),
+                description: "Fix flaky tool output".to_owned(),
+                priority: GoalPriority::Required,
+                status: GoalStatus::Active,
+            }],
+            retained_goals: Vec::new(),
+            retired_goals: Vec::new(),
+            rationale: "Tool failures appeared in history.".to_owned(),
+            next_steps: vec!["Inspect sapience-tools".to_owned()],
+        };
+        app.current_goal_plan = Some(goal_plan.clone());
+        app.self_update.goal_plan = Some(goal_plan);
+
+        app.show_goals();
+
+        let notice = app
+            .notice_message
+            .as_deref()
+            .expect("goal notice should be shown");
+        assert!(notice.contains("Current goal plan"));
+        assert!(notice.contains("Fix flaky tool output"));
+        assert!(notice.contains("Inspect sapience-tools"));
     }
 }

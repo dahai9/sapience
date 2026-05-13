@@ -10,6 +10,10 @@ use anyhow::{Context, Result};
 use sapience_model::{
     AnthropicConfig, AnthropicModelClient, ModelClient, OpenAiConfig, OpenAiModelClient,
 };
+use sapience_runtime::self_update::{
+    CandidateUpdateCommand, CommandPlan, DEFAULT_ATTEMPT_LEDGER_PATH, DEFAULT_CHANGELOG_PATH,
+    ExternalSweBenchHarnessPlan, SelfUpdateOrchestratorOptions,
+};
 use sapience_runtime::{Runtime, RuntimeOptions};
 use sapience_tools::{
     ToolRegistry, register_codex_edit_tools, register_codex_read_tools, register_shell_tools,
@@ -29,6 +33,8 @@ pub struct AppConfig {
     pub runtime: RuntimeFileConfig,
     #[serde(default)]
     pub tools: ToolsConfig,
+    #[serde(default)]
+    pub self_update: SelfUpdateFileConfig,
     #[serde(default)]
     pub openai: OpenAiFileConfig,
     #[serde(default)]
@@ -75,6 +81,7 @@ impl AppConfig {
             )
         })?;
         self.runtime.validate()?;
+        self.self_update.validate()?;
         match provider {
             ModelProvider::OpenAi => {
                 self.openai.clone().resolve().validate()?;
@@ -183,6 +190,200 @@ impl RuntimeFileConfig {
             anyhow::bail!("runtime.max_model_iterations must be greater than 0");
         }
         Ok(())
+    }
+}
+
+/// Self-update settings shared by TUI workflow commands.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+pub struct SelfUpdateFileConfig {
+    #[serde(default)]
+    pub candidate_commands: Vec<String>,
+    #[serde(default)]
+    pub candidate_mode: SelfUpdateCandidateMode,
+    #[serde(default = "default_true")]
+    pub run_swe_smoke: bool,
+    #[serde(default = "default_true")]
+    pub rollback_on_reject: bool,
+    #[serde(default)]
+    pub commit_on_accept: bool,
+    #[serde(default = "default_max_candidate_attempts")]
+    pub max_candidate_attempts: usize,
+    #[serde(default = "default_idle_watch_interval_seconds")]
+    pub idle_watch_interval_seconds: u64,
+    #[serde(default = "default_self_update_changelog_path")]
+    pub changelog_path: PathBuf,
+    #[serde(default = "default_self_update_attempt_ledger_path")]
+    pub attempt_ledger_path: PathBuf,
+    #[serde(default)]
+    pub external_swe_bench: ExternalSweBenchFileConfig,
+}
+
+impl Default for SelfUpdateFileConfig {
+    fn default() -> Self {
+        Self {
+            candidate_commands: Vec::new(),
+            candidate_mode: SelfUpdateCandidateMode::default(),
+            run_swe_smoke: true,
+            rollback_on_reject: true,
+            commit_on_accept: false,
+            max_candidate_attempts: default_max_candidate_attempts(),
+            idle_watch_interval_seconds: default_idle_watch_interval_seconds(),
+            changelog_path: default_self_update_changelog_path(),
+            attempt_ledger_path: default_self_update_attempt_ledger_path(),
+            external_swe_bench: ExternalSweBenchFileConfig::default(),
+        }
+    }
+}
+
+impl SelfUpdateFileConfig {
+    fn validate(&self) -> Result<()> {
+        if self
+            .candidate_commands
+            .iter()
+            .any(|command| command.trim().is_empty())
+        {
+            anyhow::bail!("self_update.candidate_commands must not contain empty commands");
+        }
+        if self.candidate_mode == SelfUpdateCandidateMode::Commands
+            && self.candidate_commands.is_empty()
+        {
+            anyhow::bail!("self_update.candidate_mode = \"commands\" requires candidate_commands");
+        }
+        if self.max_candidate_attempts == 0 {
+            anyhow::bail!("self_update.max_candidate_attempts must be greater than 0");
+        }
+        if self.idle_watch_interval_seconds == 0 {
+            anyhow::bail!("self_update.idle_watch_interval_seconds must be greater than 0");
+        }
+        if self.changelog_path.as_os_str().is_empty() {
+            anyhow::bail!("self_update.changelog_path must not be empty");
+        }
+        if self.attempt_ledger_path.as_os_str().is_empty() {
+            anyhow::bail!("self_update.attempt_ledger_path must not be empty");
+        }
+        self.external_swe_bench.validate()
+    }
+
+    /// Builds orchestrator options for model-turn candidate mode.
+    #[must_use]
+    pub fn orchestrator_options(&self) -> SelfUpdateOrchestratorOptions {
+        SelfUpdateOrchestratorOptions {
+            candidate_commands: if self.candidate_mode == SelfUpdateCandidateMode::Commands {
+                self.candidate_update_commands()
+            } else {
+                Vec::new()
+            },
+            run_swe_smoke: self.run_swe_smoke,
+            commit_on_accept: self.commit_on_accept,
+            rollback_on_reject: self.rollback_on_reject,
+            changelog_path: self.changelog_path.clone(),
+            attempt_ledger_path: self.attempt_ledger_path.clone(),
+            commit_message: Some("self-update-accepted-change".to_owned()),
+            max_candidate_attempts: self.max_candidate_attempts,
+            external_swe_bench: self.external_swe_bench.plan(),
+            ..SelfUpdateOrchestratorOptions::default()
+        }
+    }
+
+    /// Converts configured shell commands into sandbox-aware candidate commands.
+    #[must_use]
+    pub fn candidate_update_commands(&self) -> Vec<CandidateUpdateCommand> {
+        self.candidate_commands
+            .iter()
+            .map(|command| {
+                CandidateUpdateCommand::new(CommandPlan::exec(
+                    "configured candidate update command",
+                    command.clone(),
+                    600_000,
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Candidate implementation source used by TUI self-update runs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+pub enum SelfUpdateCandidateMode {
+    #[serde(rename = "model")]
+    #[default]
+    Model,
+    #[serde(rename = "commands")]
+    Commands,
+}
+
+/// External SWE-bench harness configuration for self-update verification.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+pub struct ExternalSweBenchFileConfig {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub baseline_command: Option<String>,
+    #[serde(default)]
+    pub candidate_command: Option<String>,
+    #[serde(default)]
+    pub artifact_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub baseline_report_path: Option<PathBuf>,
+    #[serde(default)]
+    pub candidate_report_path: Option<PathBuf>,
+}
+
+impl ExternalSweBenchFileConfig {
+    fn validate(&self) -> Result<()> {
+        let any_required = self.name.is_some()
+            || self.baseline_command.is_some()
+            || self.candidate_command.is_some()
+            || self.artifact_dir.is_some();
+        let any_report =
+            self.baseline_report_path.is_some() || self.candidate_report_path.is_some();
+        if !any_required && !any_report {
+            return Ok(());
+        }
+        if self.name.as_deref().is_none_or(str::is_empty)
+            || self.baseline_command.as_deref().is_none_or(str::is_empty)
+            || self.candidate_command.as_deref().is_none_or(str::is_empty)
+            || self.artifact_dir.is_none()
+        {
+            anyhow::bail!(
+                "self_update.external_swe_bench requires name, baseline_command, candidate_command, and artifact_dir"
+            );
+        }
+        if self.baseline_report_path.is_some() != self.candidate_report_path.is_some() {
+            anyhow::bail!(
+                "self_update.external_swe_bench official report mode requires both baseline_report_path and candidate_report_path"
+            );
+        }
+        Ok(())
+    }
+
+    /// Converts file-backed configuration into a runtime harness plan.
+    #[must_use]
+    pub fn plan(&self) -> Option<ExternalSweBenchHarnessPlan> {
+        let name = self.name.as_ref()?;
+        let baseline_command = self.baseline_command.as_ref()?;
+        let candidate_command = self.candidate_command.as_ref()?;
+        let artifact_dir = self.artifact_dir.as_ref()?;
+        let mut plan = ExternalSweBenchHarnessPlan::new(
+            name.clone(),
+            CommandPlan::exec(
+                format!("{name} baseline external SWE-bench"),
+                baseline_command.clone(),
+                600_000,
+            ),
+            CommandPlan::exec(
+                format!("{name} candidate external SWE-bench"),
+                candidate_command.clone(),
+                600_000,
+            ),
+        )
+        .with_artifact_dir(artifact_dir.clone());
+        if let (Some(baseline_report), Some(candidate_report)) =
+            (&self.baseline_report_path, &self.candidate_report_path)
+        {
+            plan =
+                plan.with_official_report_paths(baseline_report.clone(), candidate_report.clone());
+        }
+        Some(plan)
     }
 }
 
@@ -346,6 +547,26 @@ fn default_request_log_path() -> PathBuf {
     PathBuf::from("requests.jsonl")
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_max_candidate_attempts() -> usize {
+    1
+}
+
+const fn default_idle_watch_interval_seconds() -> u64 {
+    30
+}
+
+fn default_self_update_changelog_path() -> PathBuf {
+    PathBuf::from(DEFAULT_CHANGELOG_PATH)
+}
+
+fn default_self_update_attempt_ledger_path() -> PathBuf {
+    PathBuf::from(DEFAULT_ATTEMPT_LEDGER_PATH)
+}
+
 fn config_dir_from(home_dir: &Path) -> PathBuf {
     home_dir.join(CONFIG_DIR_NAME)
 }
@@ -400,4 +621,45 @@ fn build_tool_registry(toolset: Toolset) -> ToolRegistry {
     }
     register_shell_tools(&mut tool_registry);
     tool_registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AppConfig, DEFAULT_ATTEMPT_LEDGER_PATH, DEFAULT_CHANGELOG_PATH, SelfUpdateCandidateMode,
+    };
+
+    #[test]
+    fn self_update_config_defaults_match_runtime_paths() {
+        let config = AppConfig::default();
+
+        assert_eq!(
+            config.self_update.candidate_mode,
+            SelfUpdateCandidateMode::Model
+        );
+        assert!(config.self_update.run_swe_smoke);
+        assert!(config.self_update.rollback_on_reject);
+        assert!(!config.self_update.commit_on_accept);
+        assert_eq!(
+            config.self_update.changelog_path,
+            std::path::PathBuf::from(DEFAULT_CHANGELOG_PATH)
+        );
+        assert_eq!(
+            config.self_update.attempt_ledger_path,
+            std::path::PathBuf::from(DEFAULT_ATTEMPT_LEDGER_PATH)
+        );
+    }
+
+    #[test]
+    fn command_candidate_mode_requires_candidate_commands() {
+        let mut config = AppConfig::default();
+        config.self_update.candidate_mode = SelfUpdateCandidateMode::Commands;
+
+        let error = config
+            .self_update
+            .validate()
+            .expect_err("command mode should require commands");
+
+        assert!(error.to_string().contains("requires candidate_commands"));
+    }
 }
