@@ -2003,11 +2003,40 @@ async fn run_interactive(
                                 if let Some(changelog_path) = &run_report.git_trace.changelog_path {
                                     println!("  changelog: {changelog_path}");
                                 }
+                                if let Some(attempt_workspace) =
+                                    &run_report.git_trace.attempt_workspace
+                                {
+                                    println!("  attempt workspace: {attempt_workspace}");
+                                }
+                                if let Some(attempt_commit) = &run_report.git_trace.attempt_commit {
+                                    println!("  attempt commit: {attempt_commit}");
+                                }
+                                if let Some(accepted_commit) =
+                                    &run_report.git_trace.accepted_commit
+                                {
+                                    println!("  accepted commit: {accepted_commit}");
+                                }
                             }
                         } else if report.status == IdleSelfUpdateTickStatus::Ran {
                             println!("\n[idle self-update] {}", report.summary);
                             if let Some(run_report) = &report.run_report {
                                 println!("  status: {:?}", run_report.status);
+                                if let Some(changelog_path) = &run_report.git_trace.changelog_path {
+                                    println!("  changelog: {changelog_path}");
+                                }
+                                if let Some(attempt_workspace) =
+                                    &run_report.git_trace.attempt_workspace
+                                {
+                                    println!("  attempt workspace: {attempt_workspace}");
+                                }
+                                if let Some(attempt_commit) = &run_report.git_trace.attempt_commit {
+                                    println!("  attempt commit: {attempt_commit}");
+                                }
+                                if let Some(accepted_commit) =
+                                    &run_report.git_trace.accepted_commit
+                                {
+                                    println!("  accepted commit: {accepted_commit}");
+                                }
                                 current_goal_plan = Some(run_report.proposal.goal_plan.clone());
                                 session
                                     .set_goal_plan(Some(run_report.proposal.goal_plan.clone()))?;
@@ -2068,6 +2097,17 @@ async fn run_interactive(
                             println!("Update status: {:?}", run_report.status);
                             if let Some(changelog_path) = &run_report.git_trace.changelog_path {
                                 println!("Changelog: {changelog_path}");
+                            }
+                            if let Some(attempt_workspace) =
+                                &run_report.git_trace.attempt_workspace
+                            {
+                                println!("Attempt workspace: {attempt_workspace}");
+                            }
+                            if let Some(attempt_commit) = &run_report.git_trace.attempt_commit {
+                                println!("Attempt commit: {attempt_commit}");
+                            }
+                            if let Some(accepted_commit) = &run_report.git_trace.accepted_commit {
+                                println!("Accepted commit: {accepted_commit}");
                             }
                             session.set_goal_plan(Some(run_report.proposal.goal_plan.clone()))?;
                         }
