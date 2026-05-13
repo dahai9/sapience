@@ -1330,7 +1330,7 @@ fn active_or_new_tui_self_update_proposal(
 }
 
 async fn run_tui_self_update_for_proposal(
-    runtime: Arc<ModelRuntime>,
+    _runtime: Arc<ModelRuntime>,
     workspace_root: PathBuf,
     proposal: UpdateProposal,
     cancel_rx: watch::Receiver<bool>,
@@ -1348,15 +1348,14 @@ async fn run_tui_self_update_for_proposal(
 
     let runner = SelfUpdateRunner::for_workspace(workspace_root.clone())?;
     let proposal = proposal_with_external_swe_bench(proposal, &self_update_config);
-    let session = runtime.start_session(SessionId(format!("tui-self-update-{}", proposal.id)));
-    session.set_goal_plan(Some(proposal.goal_plan.clone()))?;
-    session.set_self_update_prompt(Some(proposal.implementation_prompt.clone()))?;
+    let goal_plan = proposal.goal_plan.clone();
+    let proposal_id = proposal.id.clone();
     let implementation_prompt = proposal.implementation_prompt.clone();
     runner
         .run_proposal_with_async_candidate_hook_attempts(
             proposal,
             self_update_config.orchestrator_options(),
-            |attempt| {
+            |attempt_workspace, attempt| {
                 let prompt = if attempt == 1 {
                     implementation_prompt.clone()
                 } else {
@@ -1364,11 +1363,17 @@ async fn run_tui_self_update_for_proposal(
                         "{implementation_prompt}\n\nPrevious self-update attempt was rejected. Inspect the verification feedback and make the smallest corrected patch for attempt {attempt}."
                     )
                 };
-                let session_ref = &session;
+                let goal_plan = goal_plan.clone();
+                let proposal_id = proposal_id.clone();
                 let mut cancel_rx = cancel_rx.clone();
                 async move {
+                    let runtime = config::build_runtime(attempt_workspace, None)?;
+                    let session =
+                        runtime.start_session(SessionId(format!("tui-self-update-{proposal_id}")));
+                    session.set_goal_plan(Some(goal_plan))?;
+                    session.set_self_update_prompt(Some(prompt.clone()))?;
                     let outcome =
-                        run_tui_session_turn_silent(session_ref, prompt, &mut cancel_rx).await?;
+                        run_tui_session_turn_silent(&session, prompt, &mut cancel_rx).await?;
                     Ok(vec![candidate_turn_result(outcome)])
                 }
             },

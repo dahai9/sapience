@@ -71,7 +71,7 @@ async fn main() -> Result<()> {
         if cli_args.swe_bench_prediction.is_some() {
             bail!("--swe-bench-prediction requires a non-empty prompt");
         }
-        run_interactive(runtime, workspace_root).await
+        Box::pin(run_interactive(runtime, workspace_root)).await
     } else {
         run_single_turn(&runtime, prompt, cli_args.output_format).await?;
         if let Some(prediction_path) = &cli_args.swe_bench_prediction {
@@ -824,6 +824,8 @@ async fn run_self_update_command(args: &CliArgs) -> Result<()> {
             baseline_ref: String::new(),
             final_ref: String::new(),
             accepted_commit: None,
+            attempt_commit: None,
+            attempt_workspace: None,
             changelog_path: None,
         };
         let changelog = render_execution_changelog(&proposal, &report, &git_trace);
@@ -918,13 +920,11 @@ async fn run_model_self_update_cycle(
     } else {
         planner.propose_feature(FeatureRequest::new(request.to_owned()))
     };
-    let runtime = build_runtime(workspace_root.clone(), args.max_model_iterations)?;
-    let session = runtime.start_session(SessionId("self-update-cycle".to_owned()));
-    session.set_goal_plan(Some(proposal.goal_plan.clone()))?;
-    session.set_self_update_prompt(Some(proposal.implementation_prompt.clone()))?;
-
     let orchestrated =
-        run_model_self_update_for_proposal(args, workspace_root, proposal, session).await?;
+        run_model_self_update_for_proposal(args, workspace_root, proposal, |attempt_workspace| {
+            build_runtime(attempt_workspace, args.max_model_iterations)
+        })
+        .await?;
     let report = orchestrated
         .run_report
         .as_ref()
@@ -944,13 +944,13 @@ async fn run_model_self_update_for_proposal(
     args: &CliArgs,
     workspace_root: PathBuf,
     proposal: UpdateProposal,
-    session: RuntimeSession<Box<dyn ModelClient>>,
+    build_attempt_runtime: impl FnMut(PathBuf) -> Result<Runtime<Box<dyn ModelClient>>>,
 ) -> Result<SelfUpdateOrchestratorReport> {
     run_model_self_update_for_proposal_with_options(
         workspace_root,
         proposal,
-        session,
         build_model_self_update_options(args),
+        build_attempt_runtime,
     )
     .await
 }
@@ -958,18 +958,32 @@ async fn run_model_self_update_for_proposal(
 async fn run_model_self_update_for_proposal_with_options(
     workspace_root: PathBuf,
     proposal: UpdateProposal,
-    session: RuntimeSession<Box<dyn ModelClient>>,
     options: SelfUpdateOrchestratorOptions,
+    mut build_attempt_runtime: impl FnMut(PathBuf) -> Result<Runtime<Box<dyn ModelClient>>>,
 ) -> Result<SelfUpdateOrchestratorReport> {
     let implementation_prompt = proposal.implementation_prompt.clone();
+    let goal_plan = proposal.goal_plan.clone();
+    let proposal_id = proposal.id.clone();
     SelfUpdateRunner::for_workspace(&workspace_root)?
-        .run_proposal_with_async_candidate_hook_attempts(proposal, options, |_| {
-            let implementation_prompt = implementation_prompt.clone();
-            async {
-                let outcome = run_session_turn_silent(&session, implementation_prompt).await?;
-                Ok(vec![candidate_turn_result(outcome)])
-            }
-        })
+        .run_proposal_with_async_candidate_hook_attempts(
+            proposal,
+            options,
+            |attempt_workspace, _| {
+                let implementation_prompt = implementation_prompt.clone();
+                let goal_plan = goal_plan.clone();
+                let proposal_id = proposal_id.clone();
+                let runtime = build_attempt_runtime(attempt_workspace);
+                async move {
+                    let runtime = runtime?;
+                    let session = runtime
+                        .start_session(SessionId(format!("self-update-cycle-{proposal_id}")));
+                    session.set_goal_plan(Some(goal_plan))?;
+                    session.set_self_update_prompt(Some(implementation_prompt.clone()))?;
+                    let outcome = run_session_turn_silent(&session, implementation_prompt).await?;
+                    Ok(vec![candidate_turn_result(outcome)])
+                }
+            },
+        )
         .await
 }
 
@@ -1164,11 +1178,8 @@ async fn run_model_idle_self_update_tick(
         history,
         idle_seconds,
         runs_started_in_window,
-        |_, workspace_root| async move {
-            let runtime = build_runtime(workspace_root, args.max_model_iterations)?;
-            let session = runtime.start_session(SessionId("idle-self-update-cycle".to_owned()));
-            Ok((session, build_model_self_update_options(args)))
-        },
+        build_model_self_update_options(args),
+        |attempt_workspace| build_runtime(attempt_workspace, args.max_model_iterations),
     ))
     .await
 }
@@ -1180,7 +1191,7 @@ async fn run_model_idle_self_update_tick_with_runtime(
     history: &str,
     idle_seconds: u64,
     runs_started_in_window: u32,
-    session: RuntimeSession<Box<dyn ModelClient>>,
+    build_attempt_runtime: impl FnMut(PathBuf) -> Result<Runtime<Box<dyn ModelClient>>>,
     options: SelfUpdateOrchestratorOptions,
 ) -> Result<IdleSelfUpdateTickReport> {
     Box::pin(run_model_idle_self_update_tick_inner(
@@ -1189,27 +1200,23 @@ async fn run_model_idle_self_update_tick_with_runtime(
         history,
         idle_seconds,
         runs_started_in_window,
-        |_, _| async { Ok((session, options)) },
+        options,
+        build_attempt_runtime,
     ))
     .await
 }
 
-async fn run_model_idle_self_update_tick_inner<F, Fut>(
+async fn run_model_idle_self_update_tick_inner<F>(
     args: &CliArgs,
     workspace_root: &Path,
     history: &str,
     idle_seconds: u64,
     runs_started_in_window: u32,
-    build_candidate_runtime: F,
+    options: SelfUpdateOrchestratorOptions,
+    build_attempt_runtime: F,
 ) -> Result<IdleSelfUpdateTickReport>
 where
-    F: FnOnce(UpdateProposal, PathBuf) -> Fut,
-    Fut: std::future::Future<
-            Output = Result<(
-                RuntimeSession<Box<dyn ModelClient>>,
-                SelfUpdateOrchestratorOptions,
-            )>,
-        >,
+    F: FnMut(PathBuf) -> Result<Runtime<Box<dyn ModelClient>>>,
 {
     let policy = IdleSelfUpdatePolicy {
         enabled: true,
@@ -1233,16 +1240,11 @@ where
         .proposal
         .clone()
         .context("idle self-update proposed without proposal details")?;
-    let (session, options) =
-        build_candidate_runtime(proposal.clone(), workspace_root.to_path_buf()).await?;
-    session.set_goal_plan(Some(proposal.goal_plan.clone()))?;
-    session.set_self_update_prompt(Some(proposal.implementation_prompt.clone()))?;
-
     let orchestrated = run_model_self_update_for_proposal_with_options(
         workspace_root.to_path_buf(),
         proposal,
-        session,
         options,
+        build_attempt_runtime,
     )
     .await?;
     let run_report = orchestrated
@@ -2181,13 +2183,15 @@ fn enrich_history_with_request_log(
 }
 
 async fn run_idle_candidate_turn(
-    session: &RuntimeSession<Box<dyn ModelClient>>,
+    _session: &RuntimeSession<Box<dyn ModelClient>>,
     workspace_root: &Path,
     proposal: sapience_runtime::self_update::UpdateProposal,
     ctrl_c_state: &mut CtrlCState,
 ) -> Result<sapience_runtime::self_update::SelfUpdateRunReport> {
     let runner = SelfUpdateRunner::for_workspace(workspace_root)?;
     let implementation_prompt = proposal.implementation_prompt.clone();
+    let goal_plan = proposal.goal_plan.clone();
+    let proposal_id = proposal.id.clone();
     runner
         .run_proposal_with_async_candidate_hook(
             proposal,
@@ -2202,9 +2206,14 @@ async fn run_idle_candidate_turn(
                 commit_message: "self-update-accepted-change".to_owned(),
                 ..SelfUpdateRunOptions::default()
             },
-            || async {
+            |attempt_workspace| async {
+                let runtime = build_runtime(attempt_workspace, None)?;
+                let session =
+                    runtime.start_session(SessionId(format!("idle-self-update-{proposal_id}")));
+                session.set_goal_plan(Some(goal_plan.clone()))?;
+                session.set_self_update_prompt(Some(implementation_prompt.clone()))?;
                 let outcome =
-                    run_session_turn(session, implementation_prompt, ctrl_c_state).await?;
+                    run_session_turn(&session, implementation_prompt, ctrl_c_state).await?;
                 Ok(vec![candidate_turn_result(outcome)])
             },
         )

@@ -241,6 +241,8 @@ fn execution_changelog_includes_command_results() {
         baseline_ref: "abc123def456".to_owned(),
         final_ref: "abc123def456".to_owned(),
         accepted_commit: None,
+        attempt_commit: None,
+        attempt_workspace: None,
         changelog_path: None,
     };
     let changelog = render_execution_changelog(&proposal, &report, &dummy_git_trace);
@@ -376,6 +378,8 @@ fn executor_records_external_swe_bench_harness_artifacts_and_gate_scores() {
         baseline_ref: "abc123def456".to_owned(),
         final_ref: "abc123def456".to_owned(),
         accepted_commit: None,
+        attempt_commit: None,
+        attempt_workspace: None,
         changelog_path: None,
     };
     let changelog = render_execution_changelog(&proposal, &report, &dummy_git_trace);

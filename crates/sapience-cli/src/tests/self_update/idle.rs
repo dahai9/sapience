@@ -1,7 +1,7 @@
 use std::fs;
 
 use sapience_model::{ModelClient, ModelEvent};
-use sapience_protocol::{SessionId, ToolCall, ToolCallId};
+use sapience_protocol::{ToolCall, ToolCallId};
 use sapience_runtime::{
     Runtime, RuntimeOptions,
     self_update::{IdleSelfUpdateTickStatus, SelfUpdateOrchestratorOptions, SelfUpdateRunStatus},
@@ -169,31 +169,6 @@ async fn idle_check_without_candidate_command_runs_model_self_update_turn() {
     run_git(tempdir.path(), &["commit", "-m", "baseline"]);
 
     let patch = "*** Begin Patch\n*** Update File: crates/sapience-runtime/src/lib.rs\n@@\n-pub fn marker() -> &'static str { \"before\" }\n+pub fn marker() -> &'static str { \"after\" }\n*** End Patch\n";
-    let mut tools = ToolRegistry::new();
-    register_self_modify_tools(&mut tools);
-    let runtime = Runtime::new_with_options(
-        Box::new(ScriptedModelClient::new(vec![
-            vec![ModelEvent::ToolCallRequested(ToolCall {
-                id: ToolCallId("idle_self_modify_1".to_owned()),
-                tool_name: "self_modify".to_owned(),
-                input: serde_json::json!({
-                    "action": "apply_and_test",
-                    "patch": patch,
-                    "run_tests": true,
-                }),
-            })],
-            vec![ModelEvent::Completed("patched from idle".to_owned())],
-        ])) as Box<dyn ModelClient>,
-        tools,
-        tempdir.path().to_path_buf(),
-        RuntimeOptions {
-            base_instruction: None,
-            request_log_path: None,
-            max_model_iterations: Some(4),
-        },
-    );
-    let session = runtime.start_session(SessionId("idle-self-update-test".to_owned()));
-
     let args = parse_cli_args(
         [
             "--workspace",
@@ -224,7 +199,31 @@ async fn idle_check_without_candidate_command_runs_model_self_update_turn() {
         &args.prompt,
         args.self_update.idle_seconds,
         args.self_update.idle_runs_in_window,
-        session,
+        move |attempt_workspace| {
+            let mut tools = ToolRegistry::new();
+            register_self_modify_tools(&mut tools);
+            Ok(Runtime::new_with_options(
+                Box::new(ScriptedModelClient::new(vec![
+                    vec![ModelEvent::ToolCallRequested(ToolCall {
+                        id: ToolCallId("idle_self_modify_1".to_owned()),
+                        tool_name: "self_modify".to_owned(),
+                        input: serde_json::json!({
+                            "action": "apply_and_test",
+                            "patch": patch,
+                            "run_tests": true,
+                        }),
+                    })],
+                    vec![ModelEvent::Completed("patched from idle".to_owned())],
+                ])) as Box<dyn ModelClient>,
+                tools,
+                attempt_workspace,
+                RuntimeOptions {
+                    base_instruction: None,
+                    request_log_path: None,
+                    max_model_iterations: Some(4),
+                },
+            ))
+        },
         options,
     ))
     .await

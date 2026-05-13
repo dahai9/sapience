@@ -231,11 +231,11 @@ fn orchestrator_retries_rejected_candidates_until_attempt_limit() {
                     verification_override: Some(test_pipeline(true)),
                 },
             )
-            .expect("orchestrator should retry and accept")
+            .expect("orchestrator should retry in isolated attempt workspaces")
     });
 
     let run = report.run_report.expect("run report should be present");
-    assert_eq!(report.status, SelfUpdateOrchestratorStatus::Accepted);
+    assert_eq!(report.status, SelfUpdateOrchestratorStatus::Rejected);
     assert_eq!(report.attempt_count, 2);
     assert_eq!(report.max_candidate_attempts, 2);
     assert_eq!(report.attempts.len(), 2);
@@ -243,20 +243,20 @@ fn orchestrator_retries_rejected_candidates_until_attempt_limit() {
         report.attempts[0].status,
         SelfUpdateRunStatus::RejectedRolledBack
     );
-    assert_eq!(report.attempts[1].status, SelfUpdateRunStatus::Accepted);
+    assert_eq!(
+        report.attempts[1].status,
+        SelfUpdateRunStatus::RejectedRolledBack
+    );
     assert!(!report.attempts[0].candidate_update_success);
-    assert!(report.attempts[1].candidate_update_success);
-    assert_eq!(run.status, SelfUpdateRunStatus::Accepted);
+    assert!(!report.attempts[1].candidate_update_success);
+    assert_eq!(run.status, SelfUpdateRunStatus::RejectedRolledBack);
     assert!(report.summary.contains("attempt: 2/2"));
     assert_eq!(
         fs::read_to_string(tempdir.path().join("app.txt"))
-            .expect("second candidate should update tracked file"),
-        "after accepted\n"
+            .expect("source workspace should remain unchanged"),
+        "before\n"
     );
-    assert_eq!(
-        fs::read_to_string(attempt_state).expect("attempt counter should survive rollback"),
-        "2\n"
-    );
+    assert!(!attempt_state.exists());
     let ledger_path = tempdir.path().join("docs/orchestrator-retry.jsonl");
     let parsed_ledger =
         super::super::read_attempt_ledger(&ledger_path).expect("typed attempt ledger should parse");
@@ -265,7 +265,10 @@ fn orchestrator_retries_rejected_candidates_until_attempt_limit() {
         parsed_ledger[0].status,
         SelfUpdateRunStatus::RejectedRolledBack
     );
-    assert_eq!(parsed_ledger[1].status, SelfUpdateRunStatus::Accepted);
+    assert_eq!(
+        parsed_ledger[1].status,
+        SelfUpdateRunStatus::RejectedRolledBack
+    );
     let ledger = read_jsonl_values(ledger_path);
     assert_eq!(ledger.len(), 2);
     assert_eq!(ledger[0]["attempt"], 1);
@@ -275,7 +278,7 @@ fn orchestrator_retries_rejected_candidates_until_attempt_limit() {
     assert_eq!(ledger[0]["swe_bench_gate"]["baseline_score"], 0.5);
     assert_eq!(ledger[0]["swe_bench_gate"]["candidate_score"], 1.0);
     assert_eq!(ledger[1]["attempt"], 2);
-    assert_eq!(ledger[1]["status"], "Accepted");
+    assert_eq!(ledger[1]["status"], "RejectedRolledBack");
     assert_eq!(ledger[1]["swe_bench_gate"]["evaluated"], true);
     assert_eq!(ledger[1]["swe_bench_gate"]["accepted"], true);
     assert_eq!(ledger[1]["swe_bench_gate"]["baseline_score"], 0.5);

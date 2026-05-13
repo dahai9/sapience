@@ -67,6 +67,7 @@ pub(super) fn with_mocked_verification_tools<T>(workspace: &Path, run: impl FnOn
     write_script(tool_dir.join("just"), "#!/bin/sh\nprintf 'score=2\\n'\n");
     make_executable(&tool_dir.join("cargo"));
     make_executable(&tool_dir.join("just"));
+    commit_fixture_changes(workspace, "test fixture: add mocked verification tools");
 
     run()
 }
@@ -231,6 +232,7 @@ pub(super) fn test_score_pipeline(
         path.join("swe_score.sh"),
         &format!("printf 'score={swe_score}\\n'\n"),
     );
+    commit_fixture_changes(path, "test fixture: update score pipeline scripts");
     VerificationPipeline {
         baseline_commands: vec![CommandPlan::exec(
             "baseline SWE score",
@@ -259,6 +261,7 @@ pub(super) fn test_workspace_swe_pipeline(path: &Path) -> VerificationPipeline {
         path.join("swe_state_score.sh"),
         "if grep -q 'after accepted' app.txt; then printf 'score=9\\n'; else printf 'score=10\\n'; fi\n",
     );
+    commit_fixture_changes(path, "test fixture: update workspace swe pipeline scripts");
     VerificationPipeline {
         baseline_commands: vec![CommandPlan::exec(
             "baseline SWE score",
@@ -298,6 +301,11 @@ pub(super) fn run_git(path: &Path, args: &[&str]) {
         args.join(" "),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+pub(super) fn commit_fixture_changes(path: &Path, message: &str) {
+    run_git(path, &["add", "."]);
+    run_git(path, &["commit", "-m", message]);
 }
 
 pub(super) fn git_status(path: &Path) -> String {

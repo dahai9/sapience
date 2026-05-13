@@ -372,13 +372,13 @@ fn runner_rejects_candidate_without_destructive_rollback_when_disabled() {
     assert!(report.rollback_results.is_empty());
     assert_eq!(
         fs::read_to_string(tempdir.path().join("app.txt"))
-            .expect("tracked file should remain dirty"),
-        "after rejected\n"
+            .expect("source workspace should remain unchanged"),
+        "before\n"
     );
-    assert!(tempdir.path().join("generated.txt").exists());
+    assert!(!tempdir.path().join("generated.txt").exists());
     let status = git_status(tempdir.path());
-    assert!(status.contains("M app.txt"));
-    assert!(status.contains("?? generated.txt"));
+    assert!(!status.contains("M app.txt"));
+    assert!(!status.contains("generated.txt"));
     assert_eq!(
         report.git_trace.changelog_path.as_deref(),
         Some("docs/rejected-preview.md")
@@ -538,8 +538,6 @@ async fn runner_async_candidate_hook_runs_between_baseline_and_candidate_verific
     let runner = SelfUpdateRunner::for_workspace(tempdir.path()).expect("runner should be created");
     let proposal = SelfUpdatePlanner::for_workspace(tempdir.path())
         .propose_feature(FeatureRequest::new("apply async candidate update"));
-    let workspace = tempdir.path().to_path_buf();
-
     let report = runner
         .run_proposal_with_async_candidate_hook(
             proposal,
@@ -548,8 +546,8 @@ async fn runner_async_candidate_hook_runs_between_baseline_and_candidate_verific
                 changelog_path: "docs/async-hook.md".into(),
                 ..SelfUpdateRunOptions::default()
             },
-            || async move {
-                fs::write(workspace.join("app.txt"), "after async hook\n")
+            |attempt_workspace| async move {
+                fs::write(attempt_workspace.join("app.txt"), "after async hook\n")
                     .expect("candidate hook should update tracked file");
                 Ok(vec![CommandExecutionResult {
                     label: "model self_modify candidate turn".to_owned(),
@@ -587,7 +585,6 @@ async fn runner_async_candidate_hook_attempts_write_ledger_and_retry() {
     let runner = SelfUpdateRunner::for_workspace(tempdir.path()).expect("runner should be created");
     let proposal = SelfUpdatePlanner::for_workspace(tempdir.path())
         .propose_feature(FeatureRequest::new("apply async retry candidate update"));
-    let workspace = tempdir.path().to_path_buf();
 
     let report = runner
         .run_proposal_with_async_candidate_hook_attempts(
@@ -601,22 +598,27 @@ async fn runner_async_candidate_hook_attempts_write_ledger_and_retry() {
                 verification_override: Some(test_pipeline(true)),
                 ..SelfUpdateOrchestratorOptions::default()
             },
-            |attempt| {
-                let workspace = workspace.clone();
+            |attempt_workspace, attempt| {
                 let attempt_state = attempt_state.clone();
                 async move {
                     fs::write(&attempt_state, format!("{attempt}\n"))
                         .expect("attempt state should be written");
                     if attempt < 2 {
-                        fs::write(workspace.join("app.txt"), "after rejected async hook\n")
-                            .expect("candidate hook should update tracked file");
+                        fs::write(
+                            attempt_workspace.join("app.txt"),
+                            "after rejected async hook\n",
+                        )
+                        .expect("candidate hook should update tracked file");
                         return Ok(vec![candidate_turn_result(
                             "model self_modify candidate turn",
                             false,
                         )]);
                     }
-                    fs::write(workspace.join("app.txt"), "after accepted async hook\n")
-                        .expect("candidate hook should update tracked file");
+                    fs::write(
+                        attempt_workspace.join("app.txt"),
+                        "after accepted async hook\n",
+                    )
+                    .expect("candidate hook should update tracked file");
                     Ok(vec![candidate_turn_result(
                         "model self_modify candidate turn",
                         true,

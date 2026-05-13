@@ -265,19 +265,16 @@ fn idle_scheduler_retries_rejected_candidates_until_attempt_limit() {
                 ..SelfUpdateRunOptions::default()
             })),
         ))
-        .expect("idle tick should retry and accept");
+        .expect("idle tick should retry in isolated attempt workspaces");
 
     assert_eq!(report.status, IdleSelfUpdateTickStatus::Ran);
     assert!(report.summary.contains("attempt 2/2"));
     let run_report = report.run_report.expect("run report should be present");
-    assert_eq!(run_report.status, SelfUpdateRunStatus::Accepted);
+    assert_eq!(run_report.status, SelfUpdateRunStatus::RejectedRolledBack);
     assert_eq!(
         fs::read_to_string(tempdir.path().join("app.txt"))
-            .expect("second idle candidate should update tracked file"),
-        "after idle accepted\n"
+            .expect("source workspace should remain unchanged"),
+        "before\n"
     );
-    assert_eq!(
-        fs::read_to_string(attempt_state).expect("idle attempt counter should survive rollback"),
-        "2\n"
-    );
+    assert!(!attempt_state.exists());
 }

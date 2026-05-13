@@ -599,6 +599,10 @@ pub struct SelfUpdateGitTrace {
     pub final_ref: String,
     /// Commit created by this run, if commit policy was enabled and accepted.
     pub accepted_commit: Option<String>,
+    /// Candidate attempt commit created in the isolated attempt workspace.
+    pub attempt_commit: Option<String>,
+    /// Workspace-relative path to the isolated attempt workspace.
+    pub attempt_workspace: Option<String>,
     /// Changelog path written for accepted updates.
     pub changelog_path: Option<String>,
 }
@@ -820,11 +824,14 @@ pub struct SelfUpdateExecutor {
 /// Runs a complete self-update cycle.
 #[derive(Clone, Debug)]
 pub struct SelfUpdateRunner {
+    source_root: PathBuf,
     planner: SelfUpdatePlanner,
-    executor: SelfUpdateExecutor,
+    source_executor: SelfUpdateExecutor,
 }
 
 struct RunFinalization<'a> {
+    attempt_workspace: &'a SelfUpdateAttemptWorkspace,
+    attempt_executor: &'a SelfUpdateExecutor,
     proposal: &'a UpdateProposal,
     options: &'a SelfUpdateRunOptions,
     baseline_ref: &'a str,
@@ -844,6 +851,40 @@ struct RunChangelogInput<'a> {
     commit_results: &'a [CommandExecutionResult],
     status: SelfUpdateRunStatus,
     summary: &'a str,
+}
+
+#[derive(Clone, Debug)]
+struct SelfUpdateAttemptWorkspace {
+    root: PathBuf,
+}
+
+struct ProposalRunInput {
+    attempt_workspace: SelfUpdateAttemptWorkspace,
+    attempt_executor: SelfUpdateExecutor,
+    proposal: UpdateProposal,
+    options: SelfUpdateRunOptions,
+    baseline_ref: String,
+    baseline_report: SelfUpdateExecutionReport,
+    candidate_update_results: Vec<CommandExecutionResult>,
+    candidate_workspace_status: String,
+}
+
+struct CandidateEvaluationInput<'a> {
+    attempt_executor: &'a SelfUpdateExecutor,
+    proposal: &'a UpdateProposal,
+    options: &'a SelfUpdateRunOptions,
+    baseline_ref: &'a str,
+    baseline_report: SelfUpdateExecutionReport,
+    candidate_update_results: &'a [CommandExecutionResult],
+    candidate_workspace_status: &'a str,
+}
+
+struct FinalizationOutcome {
+    final_ref: String,
+    changelog_path: Option<String>,
+    accepted_commit: Option<String>,
+    attempt_commit: Option<String>,
+    commit_results: Vec<CommandExecutionResult>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -876,8 +917,9 @@ impl SelfUpdateRunner {
     pub fn for_workspace(workspace_root: impl Into<PathBuf>) -> Result<Self> {
         let workspace_root = workspace_root.into();
         Ok(Self {
+            source_root: workspace_root.clone(),
             planner: SelfUpdatePlanner::for_workspace(workspace_root.clone()),
-            executor: SelfUpdateExecutor::for_workspace(workspace_root)?,
+            source_executor: SelfUpdateExecutor::for_workspace(workspace_root)?,
         })
     }
 
@@ -899,8 +941,8 @@ impl SelfUpdateRunner {
         options: SelfUpdateRunOptions,
     ) -> Result<SelfUpdateRunReport> {
         let candidate_commands = options.candidate_commands.clone();
-        self.run_proposal_with_candidate_hook(proposal, options, || {
-            self.run_candidate_updates(&candidate_commands)
+        self.run_proposal_with_candidate_hook(proposal, options, |attempt_root| {
+            Self::run_candidate_updates(attempt_root, &candidate_commands)
         })
     }
 
@@ -909,7 +951,7 @@ impl SelfUpdateRunner {
         &self,
         proposal: UpdateProposal,
         options: SelfUpdateRunOptions,
-        candidate_hook: impl FnOnce() -> Result<Vec<CommandExecutionResult>>,
+        candidate_hook: impl FnOnce(&Path) -> Result<Vec<CommandExecutionResult>>,
     ) -> Result<SelfUpdateRunReport> {
         let proposal = proposal_with_optional_verification_override(
             proposal,
@@ -917,8 +959,11 @@ impl SelfUpdateRunner {
         );
         let proposal =
             proposal_with_optional_external_swe_bench(proposal, options.external_swe_bench.clone());
-        let baseline_ref = self.git_ref()?;
-        let baseline_report = self.executor.execute_verification(
+        self.ensure_source_workspace_ready()?;
+        let attempt_workspace = self.create_attempt_workspace(&proposal)?;
+        let attempt_executor = SelfUpdateExecutor::for_workspace(attempt_workspace.root.clone())?;
+        let baseline_ref = Self::git_ref_for(&attempt_executor)?;
+        let baseline_report = attempt_executor.execute_verification(
             &proposal,
             SelfUpdateExecutionOptions {
                 verification_scope: VerificationScope::BaselineOnly,
@@ -926,16 +971,18 @@ impl SelfUpdateRunner {
                 rollback_mode: RollbackMode::Suppress,
             },
         )?;
-        let candidate_update_results = candidate_hook()?;
-        let candidate_workspace_status = self.candidate_workspace_status()?;
-        self.finish_proposal_run(
+        let candidate_update_results = candidate_hook(&attempt_workspace.root)?;
+        let candidate_workspace_status = Self::candidate_workspace_status(&attempt_executor)?;
+        self.finish_proposal_run(ProposalRunInput {
+            attempt_workspace,
+            attempt_executor,
             proposal,
             options,
             baseline_ref,
             baseline_report,
             candidate_update_results,
             candidate_workspace_status,
-        )
+        })
     }
 
     /// Runs a proposal with an async candidate source update hook.
@@ -946,7 +993,7 @@ impl SelfUpdateRunner {
         candidate_hook: F,
     ) -> Result<SelfUpdateRunReport>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(PathBuf) -> Fut,
         Fut: Future<Output = Result<Vec<CommandExecutionResult>>>,
     {
         let proposal = proposal_with_optional_verification_override(
@@ -955,8 +1002,11 @@ impl SelfUpdateRunner {
         );
         let proposal =
             proposal_with_optional_external_swe_bench(proposal, options.external_swe_bench.clone());
-        let baseline_ref = self.git_ref()?;
-        let baseline_report = self.executor.execute_verification(
+        self.ensure_source_workspace_ready()?;
+        let attempt_workspace = self.create_attempt_workspace(&proposal)?;
+        let attempt_executor = SelfUpdateExecutor::for_workspace(attempt_workspace.root.clone())?;
+        let baseline_ref = Self::git_ref_for(&attempt_executor)?;
+        let baseline_report = attempt_executor.execute_verification(
             &proposal,
             SelfUpdateExecutionOptions {
                 verification_scope: VerificationScope::BaselineOnly,
@@ -964,16 +1014,18 @@ impl SelfUpdateRunner {
                 rollback_mode: RollbackMode::Suppress,
             },
         )?;
-        let candidate_update_results = candidate_hook().await?;
-        let candidate_workspace_status = self.candidate_workspace_status()?;
-        self.finish_proposal_run(
+        let candidate_update_results = candidate_hook(attempt_workspace.root.clone()).await?;
+        let candidate_workspace_status = Self::candidate_workspace_status(&attempt_executor)?;
+        self.finish_proposal_run(ProposalRunInput {
+            attempt_workspace,
+            attempt_executor,
             proposal,
             options,
             baseline_ref,
             baseline_report,
             candidate_update_results,
             candidate_workspace_status,
-        )
+        })
     }
 
     /// Runs a proposal with an async candidate hook, retries rejected attempts, and records attempts.
@@ -984,7 +1036,7 @@ impl SelfUpdateRunner {
         mut candidate_hook: F,
     ) -> Result<SelfUpdateOrchestratorReport>
     where
-        F: FnMut(usize) -> Fut,
+        F: FnMut(PathBuf, usize) -> Fut,
         Fut: Future<Output = Result<Vec<CommandExecutionResult>>>,
     {
         let analysis = SelfUpdateOrchestratorAnalysis {
@@ -1026,7 +1078,7 @@ impl SelfUpdateRunner {
                 .run_proposal_with_async_candidate_hook(
                     proposal.clone(),
                     run_options.clone(),
-                    || candidate_hook(attempt),
+                    |attempt_workspace| candidate_hook(attempt_workspace, attempt),
                 )
                 .await
                 .with_context(|| format!("self-update attempt {attempt}/{max_attempts} failed"))?;
@@ -1051,7 +1103,7 @@ impl SelfUpdateRunner {
                 || !rollback_on_reject
             {
                 append_attempt_ledger_entries(
-                    &self.executor.workspace_root,
+                    &self.source_root,
                     &options.attempt_ledger_path,
                     &proposal,
                     max_attempts,
@@ -1080,30 +1132,25 @@ impl SelfUpdateRunner {
         unreachable!("self-update attempts are coerced to at least one")
     }
 
-    fn finish_proposal_run(
-        &self,
-        proposal: UpdateProposal,
-        options: SelfUpdateRunOptions,
-        baseline_ref: String,
-        baseline_report: SelfUpdateExecutionReport,
-        candidate_update_results: Vec<CommandExecutionResult>,
-        candidate_workspace_status: String,
-    ) -> Result<SelfUpdateRunReport> {
-        let (verification_report, rollback_results, status, summary) = self
-            .evaluate_candidate_update(
-                &proposal,
-                &options,
-                &baseline_ref,
-                baseline_report,
-                &candidate_update_results,
-                &candidate_workspace_status,
-            )?;
+    fn finish_proposal_run(&self, input: ProposalRunInput) -> Result<SelfUpdateRunReport> {
+        let (verification_report, rollback_results, status, summary) =
+            Self::evaluate_candidate_update(CandidateEvaluationInput {
+                attempt_executor: &input.attempt_executor,
+                proposal: &input.proposal,
+                options: &input.options,
+                baseline_ref: &input.baseline_ref,
+                baseline_report: input.baseline_report,
+                candidate_update_results: &input.candidate_update_results,
+                candidate_workspace_status: &input.candidate_workspace_status,
+            })?;
         let finalization = RunFinalization {
-            proposal: &proposal,
-            options: &options,
-            baseline_ref: &baseline_ref,
+            attempt_workspace: &input.attempt_workspace,
+            attempt_executor: &input.attempt_executor,
+            proposal: &input.proposal,
+            options: &input.options,
+            baseline_ref: &input.baseline_ref,
             verification_report: &verification_report,
-            candidate_update_results: &candidate_update_results,
+            candidate_update_results: &input.candidate_update_results,
             rollback_results: &rollback_results,
             status,
             summary: &summary,
@@ -1111,8 +1158,8 @@ impl SelfUpdateRunner {
         let (git_trace, commit_results) = self.write_trace_and_finalize(finalization)?;
 
         Ok(SelfUpdateRunReport {
-            proposal,
-            candidate_update_results,
+            proposal: input.proposal,
+            candidate_update_results: input.candidate_update_results,
             verification_report,
             rollback_results,
             commit_results,
@@ -1123,60 +1170,56 @@ impl SelfUpdateRunner {
     }
 
     fn evaluate_candidate_update(
-        &self,
-        proposal: &UpdateProposal,
-        options: &SelfUpdateRunOptions,
-        baseline_ref: &str,
-        baseline_report: SelfUpdateExecutionReport,
-        candidate_update_results: &[CommandExecutionResult],
-        candidate_workspace_status: &str,
+        input: CandidateEvaluationInput<'_>,
     ) -> Result<(
         SelfUpdateExecutionReport,
         Vec<CommandExecutionResult>,
         SelfUpdateRunStatus,
         String,
     )> {
-        let candidate_report = self.executor.execute_verification(
-            proposal,
+        let candidate_report = input.attempt_executor.execute_verification(
+            input.proposal,
             SelfUpdateExecutionOptions {
                 verification_scope: VerificationScope::CandidateOnly,
-                run_swe_smoke: options.verification.run_swe_smoke,
-                rollback_mode: options.verification.rollback_mode,
+                run_swe_smoke: input.options.verification.run_swe_smoke,
+                rollback_mode: input.options.verification.rollback_mode,
             },
         )?;
         let mut verification_report = merge_execution_reports(
-            proposal,
-            baseline_report,
+            input.proposal,
+            input.baseline_report,
             candidate_report,
-            options.verification.rollback_mode,
+            input.options.verification.rollback_mode,
         );
-        if candidate_update_results
+        if input
+            .candidate_update_results
             .iter()
             .any(|result| !result.success)
         {
             reject_candidate_update(
                 &mut verification_report,
-                &proposal.id,
+                &input.proposal.id,
                 "candidate update hook failed",
             );
-        } else if candidate_update_results.is_empty() {
+        } else if input.candidate_update_results.is_empty() {
             reject_candidate_update(
                 &mut verification_report,
-                &proposal.id,
+                &input.proposal.id,
                 "candidate update did not run any implementation step",
             );
-        } else if candidate_workspace_status.trim().is_empty() {
+        } else if input.candidate_workspace_status.trim().is_empty() {
             reject_candidate_update(
                 &mut verification_report,
-                &proposal.id,
+                &input.proposal.id,
                 "candidate update produced no workspace changes",
             );
         }
         let mut rollback_results = Vec::new();
         let status = if verification_report.comparison.accepted {
             SelfUpdateRunStatus::Accepted
-        } else if options.rollback_policy == SelfUpdateRollbackPolicy::Execute {
-            rollback_results = self.rollback_to_baseline(baseline_ref)?;
+        } else if input.options.rollback_policy == SelfUpdateRollbackPolicy::Execute {
+            rollback_results =
+                Self::rollback_to_baseline(input.attempt_executor, input.baseline_ref)?;
             ensure_all_results_succeeded(&rollback_results, "rollback to baseline")?;
             SelfUpdateRunStatus::RejectedRolledBack
         } else {
@@ -1184,18 +1227,21 @@ impl SelfUpdateRunner {
         };
         let summary = match status {
             SelfUpdateRunStatus::Accepted => {
-                format!("accepted proposal {} and wrote changelog", proposal.id)
+                format!(
+                    "accepted proposal {} and wrote changelog",
+                    input.proposal.id
+                )
             }
             SelfUpdateRunStatus::RejectedPreviewRollback => {
                 format!(
                     "rejected proposal {} without destructive rollback and wrote changelog",
-                    proposal.id
+                    input.proposal.id
                 )
             }
             SelfUpdateRunStatus::RejectedRolledBack => {
                 format!(
                     "rejected proposal {} and rolled back to baseline with changelog",
-                    proposal.id
+                    input.proposal.id
                 )
             }
         };
@@ -1207,74 +1253,137 @@ impl SelfUpdateRunner {
         &self,
         finalization: RunFinalization<'_>,
     ) -> Result<(SelfUpdateGitTrace, Vec<CommandExecutionResult>)> {
-        let mut commit_results = Vec::new();
-        let (final_ref, changelog_path, accepted_commit) = if finalization.status
-            == SelfUpdateRunStatus::Accepted
-            && finalization.options.commit_policy == SelfUpdateCommitPolicy::Commit
-        {
-            let commit_preview = preview_commit_results(&finalization.options.commit_message);
-            let git_trace_preview = SelfUpdateGitTrace {
-                baseline_ref: finalization.baseline_ref.to_owned(),
-                final_ref: finalization.baseline_ref.to_owned(),
-                accepted_commit: None,
-                changelog_path: None,
-            };
-            let changelog = render_run_changelog(RunChangelogInput {
-                proposal: finalization.proposal,
-                report: finalization.verification_report,
-                git_trace: &git_trace_preview,
-                candidate_update_results: finalization.candidate_update_results,
-                rollback_results: finalization.rollback_results,
-                commit_results: &commit_preview,
-                status: finalization.status,
-                summary: finalization.summary,
-            });
-            let written_path =
-                self.write_changelog(&finalization.options.changelog_path, &changelog)?;
-            let changelog_path = Some(relative_or_display(
-                &written_path,
-                &self.executor.workspace_root,
-            ));
-            commit_results = self.commit_accepted_change(&finalization.options.commit_message)?;
-            ensure_all_results_succeeded(&commit_results, "commit accepted change")?;
-            let final_ref = self.git_ref()?;
-            let accepted_commit = Some(final_ref.clone());
-            (final_ref, changelog_path, accepted_commit)
+        let attempt_workspace = Some(relative_or_display(
+            &finalization.attempt_workspace.root,
+            &self.source_root,
+        ));
+        let outcome = if finalization.status == SelfUpdateRunStatus::Accepted {
+            self.finalize_accepted_trace(&finalization, attempt_workspace.as_deref())?
         } else {
-            let final_ref = self.git_ref()?;
-            let git_trace_preview = SelfUpdateGitTrace {
-                baseline_ref: finalization.baseline_ref.to_owned(),
-                final_ref: final_ref.clone(),
-                accepted_commit: None,
-                changelog_path: None,
-            };
-            let changelog = render_run_changelog(RunChangelogInput {
-                proposal: finalization.proposal,
-                report: finalization.verification_report,
-                git_trace: &git_trace_preview,
-                candidate_update_results: finalization.candidate_update_results,
-                rollback_results: finalization.rollback_results,
-                commit_results: &[],
-                status: finalization.status,
-                summary: finalization.summary,
-            });
-            let written_path =
-                self.write_changelog(&finalization.options.changelog_path, &changelog)?;
-            let changelog_path = Some(relative_or_display(
-                &written_path,
-                &self.executor.workspace_root,
-            ));
-            (final_ref, changelog_path, None)
+            self.finalize_rejected_trace(&finalization, attempt_workspace.as_deref())?
         };
         Ok((
             SelfUpdateGitTrace {
                 baseline_ref: finalization.baseline_ref.to_owned(),
-                final_ref,
-                accepted_commit,
-                changelog_path,
+                final_ref: outcome.final_ref,
+                accepted_commit: outcome.accepted_commit,
+                attempt_commit: outcome.attempt_commit,
+                attempt_workspace,
+                changelog_path: outcome.changelog_path,
             },
-            commit_results,
+            outcome.commit_results,
         ))
+    }
+
+    fn finalize_accepted_trace(
+        &self,
+        finalization: &RunFinalization<'_>,
+        attempt_workspace: Option<&str>,
+    ) -> Result<FinalizationOutcome> {
+        let attempt_commit_results = Self::commit_attempt_workspace_change(
+            finalization.attempt_executor,
+            finalization.proposal,
+        )?;
+        ensure_all_results_succeeded(&attempt_commit_results, "commit accepted attempt workspace")?;
+        let attempt_commit = Self::git_ref_for(finalization.attempt_executor)?;
+        let mut apply_results =
+            self.apply_attempt_commit_to_source(finalization.attempt_workspace, &attempt_commit)?;
+        ensure_all_results_succeeded(&apply_results, "apply accepted change to source")?;
+
+        let git_trace_preview = SelfUpdateGitTrace {
+            baseline_ref: finalization.baseline_ref.to_owned(),
+            final_ref: self.git_ref()?,
+            accepted_commit: None,
+            attempt_commit: Some(attempt_commit.clone()),
+            attempt_workspace: attempt_workspace.map(str::to_owned),
+            changelog_path: None,
+        };
+        let changelog = render_run_changelog(RunChangelogInput {
+            proposal: finalization.proposal,
+            report: finalization.verification_report,
+            git_trace: &git_trace_preview,
+            candidate_update_results: finalization.candidate_update_results,
+            rollback_results: finalization.rollback_results,
+            commit_results: &apply_results,
+            status: finalization.status,
+            summary: finalization.summary,
+        });
+        let written_path =
+            self.write_source_changelog(&finalization.options.changelog_path, &changelog)?;
+        let changelog_path = Some(relative_or_display(&written_path, &self.source_root));
+
+        if finalization.options.commit_policy == SelfUpdateCommitPolicy::Commit {
+            let mut finalize_results =
+                self.commit_accepted_change(&finalization.options.commit_message)?;
+            ensure_all_results_succeeded(
+                &finalize_results,
+                "commit accepted change in source workspace",
+            )?;
+            apply_results.append(&mut finalize_results);
+            let final_ref = self.git_ref()?;
+            Ok(FinalizationOutcome {
+                final_ref: final_ref.clone(),
+                changelog_path,
+                accepted_commit: Some(final_ref),
+                attempt_commit: Some(attempt_commit),
+                commit_results: apply_results,
+            })
+        } else {
+            let stage_result = self.source_executor.run_argv(
+                "stage accepted update",
+                &["git", "add", "-A"],
+                30_000,
+            )?;
+            ensure_all_results_succeeded(
+                std::slice::from_ref(&stage_result),
+                "stage accepted change in source workspace",
+            )?;
+            apply_results.push(stage_result);
+            let final_ref = self.git_ref()?;
+            Ok(FinalizationOutcome {
+                final_ref,
+                changelog_path,
+                accepted_commit: None,
+                attempt_commit: Some(attempt_commit),
+                commit_results: apply_results,
+            })
+        }
+    }
+
+    fn finalize_rejected_trace(
+        &self,
+        finalization: &RunFinalization<'_>,
+        attempt_workspace: Option<&str>,
+    ) -> Result<FinalizationOutcome> {
+        let final_ref = self.git_ref()?;
+        let git_trace_preview = SelfUpdateGitTrace {
+            baseline_ref: finalization.baseline_ref.to_owned(),
+            final_ref: final_ref.clone(),
+            accepted_commit: None,
+            attempt_commit: None,
+            attempt_workspace: attempt_workspace.map(str::to_owned),
+            changelog_path: None,
+        };
+        let changelog = render_run_changelog(RunChangelogInput {
+            proposal: finalization.proposal,
+            report: finalization.verification_report,
+            git_trace: &git_trace_preview,
+            candidate_update_results: finalization.candidate_update_results,
+            rollback_results: finalization.rollback_results,
+            commit_results: &[],
+            status: finalization.status,
+            summary: finalization.summary,
+        });
+        let written_path =
+            self.write_source_changelog(&finalization.options.changelog_path, &changelog)?;
+        let changelog_path = Some(relative_or_display(&written_path, &self.source_root));
+        Ok(FinalizationOutcome {
+            final_ref,
+            changelog_path,
+            accepted_commit: None,
+            attempt_commit: None,
+            commit_results: Vec::new(),
+        })
     }
 
     /// Builds a proposal from idle/history text without running candidate commands.
@@ -1293,24 +1402,31 @@ impl SelfUpdateRunner {
     }
 
     fn run_candidate_updates(
-        &self,
+        attempt_root: &Path,
         commands: &[CandidateUpdateCommand],
     ) -> Result<Vec<CommandExecutionResult>> {
+        let executor = SelfUpdateExecutor::for_workspace(attempt_root.to_path_buf())?;
         commands
             .iter()
-            .map(|command| self.executor.run_command(&command.command))
+            .map(|command| executor.run_command(&command.command))
             .collect()
     }
 
-    fn rollback_to_baseline(&self, baseline_ref: &str) -> Result<Vec<CommandExecutionResult>> {
+    fn rollback_to_baseline(
+        attempt_executor: &SelfUpdateExecutor,
+        baseline_ref: &str,
+    ) -> Result<Vec<CommandExecutionResult>> {
         Ok(vec![
-            self.executor.run_argv(
+            attempt_executor.run_argv(
                 "rollback tracked files",
                 &["git", "reset", "--hard", baseline_ref],
                 30_000,
             )?,
-            self.executor
-                .run_argv("rollback untracked files", &["git", "clean", "-fd"], 30_000)?,
+            attempt_executor.run_argv(
+                "rollback untracked files",
+                &["git", "clean", "-fd"],
+                30_000,
+            )?,
         ])
     }
 
@@ -1319,9 +1435,12 @@ impl SelfUpdateRunner {
             bail!("self-update commit message must not be empty");
         }
         Ok(vec![
-            self.executor
-                .run_argv("stage accepted update", &["git", "add", "-A"], 30_000)?,
-            self.executor.run_argv(
+            self.source_executor.run_argv(
+                "stage accepted update",
+                &["git", "add", "-A"],
+                30_000,
+            )?,
+            self.source_executor.run_argv(
                 "commit accepted update",
                 &["git", "commit", "-m", message],
                 30_000,
@@ -1329,8 +1448,8 @@ impl SelfUpdateRunner {
         ])
     }
 
-    fn candidate_workspace_status(&self) -> Result<String> {
-        let result = self.executor.run_argv(
+    fn candidate_workspace_status(attempt_executor: &SelfUpdateExecutor) -> Result<String> {
+        let result = attempt_executor.run_argv(
             "inspect candidate workspace changes",
             &["git", "status", "--short"],
             30_000,
@@ -1345,6 +1464,7 @@ impl SelfUpdateRunner {
             .stdout
             .lines()
             .filter(|line| !line.contains(".sapience/"))
+            .filter(|line| !line.trim_start().starts_with("??"))
             .collect::<Vec<_>>()
             .join("\n")
             .trim()
@@ -1353,7 +1473,11 @@ impl SelfUpdateRunner {
     }
 
     fn git_ref(&self) -> Result<String> {
-        let result = self.executor.run_command(&CommandPlan::exec(
+        Self::git_ref_for(&self.source_executor)
+    }
+
+    fn git_ref_for(executor: &SelfUpdateExecutor) -> Result<String> {
+        let result = executor.run_command(&CommandPlan::exec(
             "capture git ref",
             "git rev-parse HEAD",
             30_000,
@@ -1364,8 +1488,8 @@ impl SelfUpdateRunner {
         Ok(result.stdout.trim().to_owned())
     }
 
-    fn write_changelog(&self, path: &PathBuf, changelog: &str) -> Result<PathBuf> {
-        let path = self.executor.resolve_workspace_file(path)?;
+    fn write_source_changelog(&self, path: &PathBuf, changelog: &str) -> Result<PathBuf> {
+        let path = self.source_executor.resolve_workspace_file(path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| {
                 format!("failed to create changelog directory {}", parent.display())
@@ -1374,6 +1498,182 @@ impl SelfUpdateRunner {
         fs::write(&path, changelog)
             .with_context(|| format!("failed to write changelog {}", path.display()))?;
         Ok(path)
+    }
+
+    fn ensure_source_workspace_ready(&self) -> Result<()> {
+        let result = self.source_executor.run_argv(
+            "inspect source workspace changes",
+            &["git", "status", "--short"],
+            30_000,
+        )?;
+        if !result.success {
+            bail!(
+                "failed to inspect source workspace changes: {}",
+                output_summary(&result)
+            );
+        }
+        let filtered = result
+            .stdout
+            .lines()
+            .filter(|line| !line.contains(".sapience/"))
+            .filter(|line| !line.trim_start().starts_with("??"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_owned();
+        if !filtered.is_empty() {
+            bail!(
+                "self-update source workspace must be clean before creating an isolated attempt: {}",
+                filtered.replace('\n', "; ")
+            );
+        }
+        Ok(())
+    }
+
+    fn create_attempt_workspace(
+        &self,
+        proposal: &UpdateProposal,
+    ) -> Result<SelfUpdateAttemptWorkspace> {
+        let attempt_root = self
+            .source_root
+            .join(".git")
+            .join("sapience-self-update")
+            .join("attempts")
+            .join(unique_attempt_workspace_name(&proposal.id));
+        if let Some(parent) = attempt_root.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create self-update attempt workspace parent {}",
+                    parent.display()
+                )
+            })?;
+        }
+        let argv = vec![
+            "git".to_owned(),
+            "clone".to_owned(),
+            "--local".to_owned(),
+            "--no-hardlinks".to_owned(),
+            "--quiet".to_owned(),
+            self.source_root.display().to_string(),
+            attempt_root.display().to_string(),
+        ];
+        let result = self.source_executor.run_owned_argv(
+            "create isolated self-update attempt workspace",
+            &argv,
+            120_000,
+        )?;
+        ensure_all_results_succeeded(
+            std::slice::from_ref(&result),
+            "create isolated self-update attempt workspace",
+        )?;
+        let attempt_executor = SelfUpdateExecutor::for_workspace(attempt_root.clone())?;
+        self.copy_git_identity(&attempt_executor)?;
+        Ok(SelfUpdateAttemptWorkspace { root: attempt_root })
+    }
+
+    fn commit_attempt_workspace_change(
+        attempt_executor: &SelfUpdateExecutor,
+        proposal: &UpdateProposal,
+    ) -> Result<Vec<CommandExecutionResult>> {
+        let message = format!("self-update-attempt: {}", proposal.title);
+        Ok(vec![
+            attempt_executor.run_argv(
+                "stage accepted attempt update",
+                &["git", "add", "-A"],
+                30_000,
+            )?,
+            attempt_executor.run_argv(
+                "commit accepted attempt update",
+                &["git", "commit", "-m", &message],
+                30_000,
+            )?,
+        ])
+    }
+
+    fn apply_attempt_commit_to_source(
+        &self,
+        attempt_workspace: &SelfUpdateAttemptWorkspace,
+        attempt_commit: &str,
+    ) -> Result<Vec<CommandExecutionResult>> {
+        let attempt_path = attempt_workspace.root.display().to_string();
+        Ok(vec![
+            self.source_executor.run_owned_argv(
+                "fetch accepted attempt commit into source workspace",
+                &[
+                    "git".to_owned(),
+                    "fetch".to_owned(),
+                    attempt_path,
+                    attempt_commit.to_owned(),
+                ],
+                120_000,
+            )?,
+            self.source_executor.run_argv(
+                "apply accepted attempt to source workspace",
+                &["git", "cherry-pick", "--no-commit", "FETCH_HEAD"],
+                120_000,
+            )?,
+        ])
+    }
+
+    fn copy_git_identity(&self, attempt_executor: &SelfUpdateExecutor) -> Result<()> {
+        let name = self.git_config_value("user.name")?;
+        let email = self.git_config_value("user.email")?;
+        if let Some(name) = name {
+            let result = attempt_executor.run_owned_argv(
+                "configure attempt git user.name",
+                &[
+                    "git".to_owned(),
+                    "config".to_owned(),
+                    "user.name".to_owned(),
+                    name,
+                ],
+                30_000,
+            )?;
+            ensure_all_results_succeeded(
+                std::slice::from_ref(&result),
+                "configure attempt git user.name",
+            )?;
+        }
+        if let Some(email) = email {
+            let result = attempt_executor.run_owned_argv(
+                "configure attempt git user.email",
+                &[
+                    "git".to_owned(),
+                    "config".to_owned(),
+                    "user.email".to_owned(),
+                    email,
+                ],
+                30_000,
+            )?;
+            ensure_all_results_succeeded(
+                std::slice::from_ref(&result),
+                "configure attempt git user.email",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn git_config_value(&self, key: &str) -> Result<Option<String>> {
+        let result = self.source_executor.run_owned_argv(
+            "read source git config",
+            &[
+                "git".to_owned(),
+                "config".to_owned(),
+                "--get".to_owned(),
+                key.to_owned(),
+            ],
+            30_000,
+        )?;
+        if result.success {
+            return Ok(Some(result.stdout.trim().to_owned()));
+        }
+        if result.exit_code == Some(1) {
+            return Ok(None);
+        }
+        bail!(
+            "failed to read source git config {key}: {}",
+            output_summary(&result)
+        );
     }
 }
 
@@ -1827,6 +2127,20 @@ impl SelfUpdateExecutor {
         let workdir = self.resolve_workdir(".")?;
         let cmd = display_argv(&argv);
         self.run_argv_in_workdir(label, &argv, &cmd, &workdir, timeout_ms)
+    }
+
+    fn run_owned_argv(
+        &self,
+        label: &str,
+        argv: &[String],
+        timeout_ms: u64,
+    ) -> Result<CommandExecutionResult> {
+        if argv.is_empty() {
+            bail!("self-update argv command must not be empty");
+        }
+        let workdir = self.resolve_workdir(".")?;
+        let cmd = display_argv(argv);
+        self.run_argv_in_workdir(label, argv, &cmd, &workdir, timeout_ms)
     }
 
     fn run_argv_in_workdir(
@@ -2378,6 +2692,18 @@ pub fn render_execution_changelog(
         writeln!(changelog, "- Accepted commit: `{}`", short_hash(accepted))
             .expect("writing to String should not fail");
     }
+    if let Some(attempt_commit) = &git_trace.attempt_commit {
+        writeln!(
+            changelog,
+            "- Attempt commit: `{}`",
+            short_hash(attempt_commit)
+        )
+        .expect("writing to String should not fail");
+    }
+    if let Some(attempt_workspace) = &git_trace.attempt_workspace {
+        writeln!(changelog, "- Attempt workspace: `{attempt_workspace}`")
+            .expect("writing to String should not fail");
+    }
     if let Some(path) = &git_trace.changelog_path {
         writeln!(changelog, "- Changelog path: `{path}`")
             .expect("writing to String should not fail");
@@ -2492,36 +2818,6 @@ fn ensure_all_results_succeeded(results: &[CommandExecutionResult], context: &st
         bail!("{context} failed: {}", output_summary(failed));
     }
     Ok(())
-}
-
-fn preview_commit_results(message: &str) -> Vec<CommandExecutionResult> {
-    [
-        ("stage accepted update", "git add -A".to_owned()),
-        (
-            "commit accepted update",
-            display_argv(&[
-                "git".to_owned(),
-                "commit".to_owned(),
-                "-m".to_owned(),
-                message.to_owned(),
-            ]),
-        ),
-    ]
-    .into_iter()
-    .map(|(label, cmd)| CommandExecutionResult {
-        label: label.to_owned(),
-        cmd,
-        workdir: ".".to_owned(),
-        success: true,
-        exit_code: None,
-        timed_out: false,
-        sandbox: SandboxExecutionMetadata::new("planned", true, true),
-        stdout: "planned commit command".to_owned(),
-        stderr: String::new(),
-        score: None,
-        duration_ms: 0,
-    })
-    .collect()
 }
 
 fn short_hash(hash: &str) -> &str {
@@ -2980,6 +3276,14 @@ fn relative_or_display(path: &std::path::Path, root: &std::path::Path) -> String
     } else {
         relative.display().to_string()
     }
+}
+
+fn unique_attempt_workspace_name(proposal_id: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    format!("{}-{now}", sentence_slug(proposal_id))
 }
 
 fn render_changelog_body(
@@ -3693,13 +3997,13 @@ fn commit_attempt_ledger(
         bail!("attempt ledger commit message must not be empty");
     }
     let path_arg = ledger_path.to_string_lossy().to_string();
-    let stage = runner.executor.run_argv(
+    let stage = runner.source_executor.run_argv(
         "stage attempt ledger",
         &["git", "add", "--", &path_arg],
         30_000,
     )?;
     ensure_all_results_succeeded(std::slice::from_ref(&stage), "stage attempt ledger")?;
-    let commit = runner.executor.run_argv(
+    let commit = runner.source_executor.run_argv(
         "commit attempt ledger",
         &["git", "commit", "-m", message],
         30_000,
