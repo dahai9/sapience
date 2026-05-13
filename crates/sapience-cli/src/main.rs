@@ -900,7 +900,21 @@ async fn run_self_update_cycle(
         .context("orchestrated self-update did not produce a run report")?;
 
     match args.output_format {
-        OutputFormat::Human => println!("{}", report.summary),
+        OutputFormat::Human => {
+            println!("{}", report.summary);
+            if let Some(changelog_path) = &report.git_trace.changelog_path {
+                println!("changelog: {changelog_path}");
+            }
+            if let Some(attempt_workspace) = &report.git_trace.attempt_workspace {
+                println!("attempt workspace: {attempt_workspace}");
+            }
+            if let Some(attempt_commit) = &report.git_trace.attempt_commit {
+                println!("attempt commit: {attempt_commit}");
+            }
+            if let Some(accepted_commit) = &report.git_trace.accepted_commit {
+                println!("accepted commit: {accepted_commit}");
+            }
+        }
         OutputFormat::Json => {
             serde_json::to_writer_pretty(io::stdout(), &report)?;
             println!();
@@ -931,7 +945,21 @@ async fn run_model_self_update_cycle(
         .context("model self-update did not produce a run report")?;
 
     match args.output_format {
-        OutputFormat::Human => println!("{}", report.summary),
+        OutputFormat::Human => {
+            println!("{}", report.summary);
+            if let Some(changelog_path) = &report.git_trace.changelog_path {
+                println!("changelog: {changelog_path}");
+            }
+            if let Some(attempt_workspace) = &report.git_trace.attempt_workspace {
+                println!("attempt workspace: {attempt_workspace}");
+            }
+            if let Some(attempt_commit) = &report.git_trace.attempt_commit {
+                println!("attempt commit: {attempt_commit}");
+            }
+            if let Some(accepted_commit) = &report.git_trace.accepted_commit {
+                println!("accepted commit: {accepted_commit}");
+            }
+        }
         OutputFormat::Json => {
             serde_json::to_writer_pretty(io::stdout(), &orchestrated)?;
             println!();

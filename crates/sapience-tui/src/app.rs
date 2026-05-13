@@ -835,6 +835,12 @@ fn append_run_report_summary(lines: &mut Vec<String>, report: &SelfUpdateOrchest
         } else {
             lines.push("Accepted commit: none".to_owned());
         }
+        if let Some(commit) = &run_report.git_trace.attempt_commit {
+            lines.push(format!("Attempt commit: {commit}"));
+        }
+        if let Some(workspace) = &run_report.git_trace.attempt_workspace {
+            lines.push(format!("Attempt workspace: {workspace}"));
+        }
         lines.push(format!(
             "Rollback commands: {} | Commit commands: {}",
             run_report.rollback_results.len(),
