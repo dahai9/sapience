@@ -581,6 +581,17 @@ async fn runner_async_candidate_hook_runs_between_baseline_and_candidate_verific
 async fn runner_async_candidate_hook_attempts_write_ledger_and_retry() {
     let tempdir = tempdir().expect("tempdir should be created");
     setup_self_update_repo(tempdir.path());
+    fs::create_dir_all(tempdir.path().join("docs")).expect("docs dir should be created");
+    fs::write(
+        tempdir.path().join("docs/async-attempts.md"),
+        "tracked changelog seed\n",
+    )
+    .expect("tracked changelog should be written");
+    run_git(tempdir.path(), &["add", "docs/async-attempts.md"]);
+    run_git(
+        tempdir.path(),
+        &["commit", "-m", "track async attempts changelog"],
+    );
     let attempt_state = tempdir.path().join(".git/sapience-async-attempt-count");
     let runner = SelfUpdateRunner::for_workspace(tempdir.path()).expect("runner should be created");
     let proposal = SelfUpdatePlanner::for_workspace(tempdir.path())

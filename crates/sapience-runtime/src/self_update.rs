@@ -959,7 +959,7 @@ impl SelfUpdateRunner {
         );
         let proposal =
             proposal_with_optional_external_swe_bench(proposal, options.external_swe_bench.clone());
-        self.ensure_source_workspace_ready()?;
+        self.ensure_source_workspace_ready(std::slice::from_ref(&options.changelog_path))?;
         let attempt_workspace = self.create_attempt_workspace(&proposal)?;
         let attempt_executor = SelfUpdateExecutor::for_workspace(attempt_workspace.root.clone())?;
         let baseline_ref = Self::git_ref_for(&attempt_executor)?;
@@ -1002,7 +1002,7 @@ impl SelfUpdateRunner {
         );
         let proposal =
             proposal_with_optional_external_swe_bench(proposal, options.external_swe_bench.clone());
-        self.ensure_source_workspace_ready()?;
+        self.ensure_source_workspace_ready(std::slice::from_ref(&options.changelog_path))?;
         let attempt_workspace = self.create_attempt_workspace(&proposal)?;
         let attempt_executor = SelfUpdateExecutor::for_workspace(attempt_workspace.root.clone())?;
         let baseline_ref = Self::git_ref_for(&attempt_executor)?;
@@ -1500,7 +1500,7 @@ impl SelfUpdateRunner {
         Ok(path)
     }
 
-    fn ensure_source_workspace_ready(&self) -> Result<()> {
+    fn ensure_source_workspace_ready(&self, managed_paths: &[PathBuf]) -> Result<()> {
         let result = self.source_executor.run_argv(
             "inspect source workspace changes",
             &["git", "status", "--short"],
@@ -1512,11 +1512,16 @@ impl SelfUpdateRunner {
                 output_summary(&result)
             );
         }
+        let managed_paths = managed_paths
+            .iter()
+            .map(|path| managed_source_path(path, &self.source_root))
+            .collect::<Vec<_>>();
         let filtered = result
             .stdout
             .lines()
             .filter(|line| !line.contains(".sapience/"))
             .filter(|line| !line.trim_start().starts_with("??"))
+            .filter(|line| !is_managed_dirty_path(line, &managed_paths))
             .collect::<Vec<_>>()
             .join("\n")
             .trim()
@@ -1675,6 +1680,25 @@ impl SelfUpdateRunner {
             output_summary(&result)
         );
     }
+}
+
+fn managed_source_path(path: &Path, source_root: &Path) -> String {
+    if path.is_absolute() {
+        relative_or_display(path, source_root)
+    } else {
+        path.display().to_string()
+    }
+}
+
+fn is_managed_dirty_path(status_line: &str, managed_paths: &[String]) -> bool {
+    let path_part = status_line.get(3..).unwrap_or(status_line).trim();
+    let path_part = path_part
+        .rsplit_once(" -> ")
+        .map_or(path_part, |(_, renamed)| renamed)
+        .trim();
+    managed_paths
+        .iter()
+        .any(|managed| path_part == managed || path_part.ends_with(managed))
 }
 
 impl IdleSelfUpdateScheduler {
