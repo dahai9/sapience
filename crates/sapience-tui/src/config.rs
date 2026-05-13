@@ -194,6 +194,7 @@ impl RuntimeFileConfig {
 }
 
 /// Self-update settings shared by TUI workflow commands.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct SelfUpdateFileConfig {
     #[serde(default)]
