@@ -200,6 +200,8 @@ pub struct SelfUpdateFileConfig {
     pub candidate_commands: Vec<String>,
     #[serde(default)]
     pub candidate_mode: SelfUpdateCandidateMode,
+    #[serde(default)]
+    pub auto_idle_watch: bool,
     #[serde(default = "default_true")]
     pub run_swe_smoke: bool,
     #[serde(default = "default_true")]
@@ -210,6 +212,12 @@ pub struct SelfUpdateFileConfig {
     pub max_candidate_attempts: usize,
     #[serde(default = "default_idle_watch_interval_seconds")]
     pub idle_watch_interval_seconds: u64,
+    #[serde(default = "default_idle_min_seconds")]
+    pub idle_min_seconds: u64,
+    #[serde(default = "default_idle_max_runs_per_window")]
+    pub idle_max_runs_per_window: u32,
+    #[serde(default)]
+    pub require_clean_worktree: bool,
     #[serde(default = "default_self_update_changelog_path")]
     pub changelog_path: PathBuf,
     #[serde(default = "default_self_update_attempt_ledger_path")]
@@ -223,11 +231,15 @@ impl Default for SelfUpdateFileConfig {
         Self {
             candidate_commands: Vec::new(),
             candidate_mode: SelfUpdateCandidateMode::default(),
+            auto_idle_watch: false,
             run_swe_smoke: true,
             rollback_on_reject: true,
             commit_on_accept: false,
             max_candidate_attempts: default_max_candidate_attempts(),
             idle_watch_interval_seconds: default_idle_watch_interval_seconds(),
+            idle_min_seconds: default_idle_min_seconds(),
+            idle_max_runs_per_window: default_idle_max_runs_per_window(),
+            require_clean_worktree: false,
             changelog_path: default_self_update_changelog_path(),
             attempt_ledger_path: default_self_update_attempt_ledger_path(),
             external_swe_bench: ExternalSweBenchFileConfig::default(),
@@ -254,6 +266,12 @@ impl SelfUpdateFileConfig {
         }
         if self.idle_watch_interval_seconds == 0 {
             anyhow::bail!("self_update.idle_watch_interval_seconds must be greater than 0");
+        }
+        if self.idle_min_seconds == 0 {
+            anyhow::bail!("self_update.idle_min_seconds must be greater than 0");
+        }
+        if self.idle_max_runs_per_window == 0 {
+            anyhow::bail!("self_update.idle_max_runs_per_window must be greater than 0");
         }
         if self.changelog_path.as_os_str().is_empty() {
             anyhow::bail!("self_update.changelog_path must not be empty");
@@ -559,6 +577,14 @@ const fn default_idle_watch_interval_seconds() -> u64 {
     30
 }
 
+const fn default_idle_min_seconds() -> u64 {
+    60
+}
+
+const fn default_idle_max_runs_per_window() -> u32 {
+    1
+}
+
 fn default_self_update_changelog_path() -> PathBuf {
     PathBuf::from(DEFAULT_CHANGELOG_PATH)
 }
@@ -637,9 +663,12 @@ mod tests {
             config.self_update.candidate_mode,
             SelfUpdateCandidateMode::Model
         );
+        assert!(!config.self_update.auto_idle_watch);
         assert!(config.self_update.run_swe_smoke);
         assert!(config.self_update.rollback_on_reject);
         assert!(!config.self_update.commit_on_accept);
+        assert_eq!(config.self_update.idle_min_seconds, 60);
+        assert_eq!(config.self_update.idle_max_runs_per_window, 1);
         assert_eq!(
             config.self_update.changelog_path,
             std::path::PathBuf::from(DEFAULT_CHANGELOG_PATH)

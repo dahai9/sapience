@@ -2011,8 +2011,7 @@ async fn run_interactive(
                                 if let Some(attempt_commit) = &run_report.git_trace.attempt_commit {
                                     println!("  attempt commit: {attempt_commit}");
                                 }
-                                if let Some(accepted_commit) =
-                                    &run_report.git_trace.accepted_commit
+                                if let Some(accepted_commit) = &run_report.git_trace.accepted_commit
                                 {
                                     println!("  accepted commit: {accepted_commit}");
                                 }
@@ -2032,8 +2031,7 @@ async fn run_interactive(
                                 if let Some(attempt_commit) = &run_report.git_trace.attempt_commit {
                                     println!("  attempt commit: {attempt_commit}");
                                 }
-                                if let Some(accepted_commit) =
-                                    &run_report.git_trace.accepted_commit
+                                if let Some(accepted_commit) = &run_report.git_trace.accepted_commit
                                 {
                                     println!("  accepted commit: {accepted_commit}");
                                 }
@@ -2098,8 +2096,7 @@ async fn run_interactive(
                             if let Some(changelog_path) = &run_report.git_trace.changelog_path {
                                 println!("Changelog: {changelog_path}");
                             }
-                            if let Some(attempt_workspace) =
-                                &run_report.git_trace.attempt_workspace
+                            if let Some(attempt_workspace) = &run_report.git_trace.attempt_workspace
                             {
                                 println!("Attempt workspace: {attempt_workspace}");
                             }

@@ -29,7 +29,8 @@ use sapience_runtime::self_update::{
     CommandExecutionResult, FeatureRequest, IdleSelfUpdateMode, IdleSelfUpdatePolicy,
     IdleSelfUpdateScheduler, IdleSelfUpdateSource, IdleSelfUpdateTick, IdleSelfUpdateTickReport,
     IdleSelfUpdateTickStatus, SandboxExecutionMetadata, SelfUpdateExecutionOptions,
-    SelfUpdateExecutor, SelfUpdateOrchestrator, SelfUpdateRunner, UpdateProposal,
+    SelfUpdateExecutor, SelfUpdateOrchestrator, SelfUpdateOrchestratorReport, SelfUpdateRunner,
+    UpdateProposal,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -72,12 +73,16 @@ enum SelfUpdateSettingsCommand {
     SetRunSweSmoke(bool),
     SetRollbackOnReject(bool),
     SetCommitOnAccept(bool),
+    SetAutoIdleWatch(bool),
     SetCandidateMode(config::SelfUpdateCandidateMode),
     AddCandidateCommand(String),
     RemoveCandidateCommand(usize),
     ClearCandidateCommands,
     SetMaxCandidateAttempts(usize),
     SetIdleWatchIntervalSeconds(u64),
+    SetIdleMinSeconds(u64),
+    SetIdleMaxRunsPerWindow(u32),
+    SetRequireCleanWorktree(bool),
     SetChangelogPath(PathBuf),
     SetAttemptLedgerPath(PathBuf),
     SetExternalSweBenchName(String),
@@ -94,12 +99,20 @@ enum OptionalPathSetting {
     Set(PathBuf),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SelfUpdateTaskKind {
+    Run,
+    Verify,
+    IdleWatch,
+}
+
 struct TuiSelfUpdateTask {
     id: u64,
     cancel_tx: watch::Sender<bool>,
     join_handle: JoinHandle<()>,
     abort_on_cancel: bool,
     cancel_requested: bool,
+    kind: SelfUpdateTaskKind,
 }
 
 impl TuiSelfUpdateTask {
@@ -134,6 +147,17 @@ struct SelfUpdateCommandContext<'a> {
     active_task: &'a mut Option<TuiSelfUpdateTask>,
     next_task_id: &'a mut u64,
     config: &'a config::SelfUpdateFileConfig,
+}
+
+#[derive(Clone, Copy)]
+struct TuiIdleWatchState {
+    observed_idle_seconds: u64,
+    runs_started_in_window: u32,
+}
+
+enum TuiIdleWatchStep {
+    Report(IdleSelfUpdateTickReport),
+    Run(SelfUpdateOrchestratorReport),
 }
 
 #[tokio::main]
@@ -340,6 +364,14 @@ fn handle_tui_event(
                 if matches!(app.state, AppState::Busy) {
                     app.state = AppState::Idle;
                 }
+                maybe_start_tui_auto_idle_watch(
+                    app,
+                    runtime_context.runtime,
+                    runtime_context.workspace_root,
+                    task_context.active_self_update_task,
+                    task_context.next_self_update_task_id,
+                    task_context.self_update_config,
+                );
             }
         }
         TuiEvent::SelfUpdateTaskFinished { task_id, outcome } => {
@@ -367,6 +399,16 @@ fn handle_tui_event(
                             app.set_self_update_failed(message);
                         }
                     }
+                }
+                if !cancel_requested {
+                    maybe_start_tui_auto_idle_watch(
+                        app,
+                        runtime_context.runtime,
+                        runtime_context.workspace_root,
+                        task_context.active_self_update_task,
+                        task_context.next_self_update_task_id,
+                        task_context.self_update_config,
+                    );
                 }
             }
         }
@@ -438,6 +480,7 @@ fn handle_input(
                 && task_context.active_forwarder.is_none()
                 && !app.input_buffer.is_empty()
             {
+                stop_tui_idle_watch(task_context.active_self_update_task);
                 if handle_tui_command(
                     app,
                     runtime_context.runtime,
@@ -596,10 +639,11 @@ fn handle_self_update_command(
             cancel_self_update_task(app, context.active_task);
         }
         SelfUpdateCommand::IdleCheck => {
-            run_tui_self_update_idle_check(app, context.workspace_root)?;
+            run_tui_self_update_idle_check(app, context.workspace_root, context.config)?;
         }
         SelfUpdateCommand::IdleWatch => start_tui_self_update_idle_watch(
             app,
+            context.runtime,
             context.workspace_root,
             context.active_task,
             context.next_task_id,
@@ -640,6 +684,10 @@ fn parse_self_update_settings_command(input: &str) -> Option<SelfUpdateSettingsC
         "swe-smoke" => parse_on_off(value).map(SelfUpdateSettingsCommand::SetRunSweSmoke),
         "rollback" => parse_on_off(value).map(SelfUpdateSettingsCommand::SetRollbackOnReject),
         "commit" => parse_on_off(value).map(SelfUpdateSettingsCommand::SetCommitOnAccept),
+        "auto-idle" => parse_on_off(value).map(SelfUpdateSettingsCommand::SetAutoIdleWatch),
+        "clean-worktree" => {
+            parse_on_off(value).map(SelfUpdateSettingsCommand::SetRequireCleanWorktree)
+        }
         "candidate-mode" => match value {
             "model" => Some(SelfUpdateSettingsCommand::SetCandidateMode(
                 config::SelfUpdateCandidateMode::Model,
@@ -658,6 +706,14 @@ fn parse_self_update_settings_command(input: &str) -> Option<SelfUpdateSettingsC
             .parse::<u64>()
             .ok()
             .map(SelfUpdateSettingsCommand::SetIdleWatchIntervalSeconds),
+        "idle-min-seconds" => value
+            .parse::<u64>()
+            .ok()
+            .map(SelfUpdateSettingsCommand::SetIdleMinSeconds),
+        "idle-max-runs" => value
+            .parse::<u32>()
+            .ok()
+            .map(SelfUpdateSettingsCommand::SetIdleMaxRunsPerWindow),
         "changelog-path" => {
             parse_path_setting(value).map(SelfUpdateSettingsCommand::SetChangelogPath)
         }
@@ -863,6 +919,7 @@ fn start_tui_self_update_run(
         join_handle,
         abort_on_cancel: false,
         cancel_requested: false,
+        kind: SelfUpdateTaskKind::Run,
     });
     Ok(())
 }
@@ -922,11 +979,16 @@ fn start_tui_self_update_verify(
         join_handle,
         abort_on_cancel: true,
         cancel_requested: false,
+        kind: SelfUpdateTaskKind::Verify,
     });
     Ok(())
 }
 
-fn run_tui_self_update_idle_check(app: &mut App, workspace_root: &Path) -> Result<()> {
+fn run_tui_self_update_idle_check(
+    app: &mut App,
+    workspace_root: &Path,
+    self_update_config: &config::SelfUpdateFileConfig,
+) -> Result<()> {
     let history_text = tui_history_text(app);
     if history_text.trim().is_empty() {
         app.show_notice(
@@ -934,13 +996,20 @@ fn run_tui_self_update_idle_check(app: &mut App, workspace_root: &Path) -> Resul
         );
         return Ok(());
     }
-    let report = run_idle_proposal_tick(workspace_root, history_text)?;
+    let report = run_tui_idle_proposal_tick(
+        workspace_root,
+        history_text,
+        self_update_policy_from_config(self_update_config),
+        self_update_config.idle_min_seconds,
+        0,
+    )?;
     app.set_self_update_idle_report(1, report);
     Ok(())
 }
 
 fn start_tui_self_update_idle_watch(
     app: &mut App,
+    runtime: &Arc<ModelRuntime>,
     workspace_root: &Path,
     active_self_update_task: &mut Option<TuiSelfUpdateTask>,
     next_self_update_task_id: &mut u64,
@@ -964,19 +1033,38 @@ fn start_tui_self_update_idle_watch(
     *next_self_update_task_id = next_self_update_task_id.saturating_add(1);
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let tx = app.event_tx.clone();
+    let runtime = Arc::clone(runtime);
     let workspace_root = workspace_root.to_path_buf();
     let interval_seconds = self_update_config.idle_watch_interval_seconds;
+    let history_text = history_text;
+    let self_update_config = self_update_config.clone();
     app.mark_self_update_idle_watching(task_id);
     let join_handle = tokio::spawn(async move {
         let mut tick = 0_u32;
+        let mut watch_state = TuiIdleWatchState {
+            observed_idle_seconds: 0,
+            runs_started_in_window: 0,
+        };
         loop {
             if *cancel_rx.borrow() {
                 break;
             }
             tick = tick.saturating_add(1);
-            let report = run_idle_proposal_tick(&workspace_root, history_text.clone());
-            match report {
-                Ok(report) => {
+            let (idle_seconds, runs_started_in_window) =
+                next_tui_idle_watch_tick(&mut watch_state, interval_seconds);
+            let step = run_tui_idle_watch_step(
+                Arc::clone(&runtime),
+                &workspace_root,
+                history_text.clone(),
+                idle_seconds,
+                runs_started_in_window,
+                self_update_config.clone(),
+                cancel_rx.clone(),
+            )
+            .await;
+            match step {
+                Ok(TuiIdleWatchStep::Report(report)) => {
+                    let status = report.status;
                     if tx
                         .send(TuiEvent::SelfUpdateIdleTick {
                             task_id,
@@ -988,6 +1076,21 @@ fn start_tui_self_update_idle_watch(
                     {
                         return;
                     }
+                    if matches!(
+                        status,
+                        IdleSelfUpdateTickStatus::Proposed | IdleSelfUpdateTickStatus::Ran
+                    ) {
+                        record_tui_idle_watch_update_started(&mut watch_state);
+                    }
+                }
+                Ok(TuiIdleWatchStep::Run(report)) => {
+                    let _ = tx
+                        .send(TuiEvent::SelfUpdateTaskFinished {
+                            task_id,
+                            outcome: Box::new(Ok(SelfUpdateTaskOutcome::Run(Box::new(report)))),
+                        })
+                        .await;
+                    return;
                 }
                 Err(error) => {
                     let _ = tx
@@ -1022,21 +1125,132 @@ fn start_tui_self_update_idle_watch(
         join_handle,
         abort_on_cancel: false,
         cancel_requested: false,
+        kind: SelfUpdateTaskKind::IdleWatch,
     });
 }
 
-fn run_idle_proposal_tick(
+fn run_tui_idle_proposal_tick(
     workspace_root: &Path,
     history_text: String,
+    policy: IdleSelfUpdatePolicy,
+    idle_seconds: u64,
+    runs_started_in_window: u32,
 ) -> Result<IdleSelfUpdateTickReport> {
-    let scheduler =
-        IdleSelfUpdateScheduler::for_workspace(workspace_root, IdleSelfUpdatePolicy::default())?;
+    let scheduler = IdleSelfUpdateScheduler::for_workspace(workspace_root, policy)?;
     scheduler.tick(IdleSelfUpdateTick {
-        idle_seconds: 0,
-        runs_started_in_window: 0,
+        idle_seconds,
+        runs_started_in_window,
         source: IdleSelfUpdateSource::History(history_text),
         mode: IdleSelfUpdateMode::ProposalOnly,
     })
+}
+
+fn self_update_policy_from_config(
+    self_update_config: &config::SelfUpdateFileConfig,
+) -> IdleSelfUpdatePolicy {
+    IdleSelfUpdatePolicy {
+        enabled: true,
+        min_idle_seconds: self_update_config.idle_min_seconds,
+        require_clean_worktree: self_update_config.require_clean_worktree,
+        max_runs_per_window: self_update_config.idle_max_runs_per_window,
+    }
+}
+
+const fn next_tui_idle_watch_tick(
+    state: &mut TuiIdleWatchState,
+    interval_seconds: u64,
+) -> (u64, u32) {
+    state.observed_idle_seconds = state.observed_idle_seconds.saturating_add(interval_seconds);
+    (state.observed_idle_seconds, state.runs_started_in_window)
+}
+
+const fn record_tui_idle_watch_update_started(state: &mut TuiIdleWatchState) {
+    state.runs_started_in_window = state.runs_started_in_window.saturating_add(1);
+    state.observed_idle_seconds = 0;
+}
+
+fn stop_tui_idle_watch(active_self_update_task: &mut Option<TuiSelfUpdateTask>) {
+    if active_self_update_task
+        .as_ref()
+        .is_some_and(|task| task.kind == SelfUpdateTaskKind::IdleWatch)
+    {
+        if let Some(task) = active_self_update_task.as_mut() {
+            task.cancel();
+        }
+        *active_self_update_task = None;
+    }
+}
+
+fn maybe_start_tui_auto_idle_watch(
+    app: &mut App,
+    runtime: &Arc<ModelRuntime>,
+    workspace_root: &Path,
+    active_self_update_task: &mut Option<TuiSelfUpdateTask>,
+    next_self_update_task_id: &mut u64,
+    self_update_config: &config::SelfUpdateFileConfig,
+) {
+    if !self_update_config.auto_idle_watch
+        || !matches!(app.state, AppState::Idle)
+        || active_self_update_task.is_some()
+        || tui_history_text(app).trim().is_empty()
+    {
+        return;
+    }
+    start_tui_self_update_idle_watch(
+        app,
+        runtime,
+        workspace_root,
+        active_self_update_task,
+        next_self_update_task_id,
+        self_update_config,
+    );
+}
+
+async fn run_tui_idle_watch_step(
+    runtime: Arc<ModelRuntime>,
+    workspace_root: &Path,
+    history_text: String,
+    idle_seconds: u64,
+    runs_started_in_window: u32,
+    self_update_config: config::SelfUpdateFileConfig,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<TuiIdleWatchStep> {
+    let policy = self_update_policy_from_config(&self_update_config);
+    let report = run_tui_idle_proposal_tick(
+        workspace_root,
+        history_text.clone(),
+        policy,
+        idle_seconds,
+        runs_started_in_window,
+    )?;
+    if report.status != IdleSelfUpdateTickStatus::Proposed {
+        return Ok(TuiIdleWatchStep::Report(report));
+    }
+
+    if self_update_config.candidate_mode == config::SelfUpdateCandidateMode::Commands {
+        let workspace_root = workspace_root.to_path_buf();
+        let orchestrator_options = self_update_config.orchestrator_options();
+        let run_report = tokio::task::spawn_blocking(move || {
+            SelfUpdateOrchestrator::for_workspace(&workspace_root)?
+                .evolve_from_history(&history_text, orchestrator_options)
+        })
+        .await
+        .context("tui idle-watch candidate command task failed")??;
+        return Ok(TuiIdleWatchStep::Run(run_report));
+    }
+
+    let proposal = report
+        .proposal
+        .context("idle-watch proposed without proposal details")?;
+    let run_report = run_tui_self_update_for_proposal(
+        runtime,
+        workspace_root.to_path_buf(),
+        proposal,
+        cancel_rx,
+        self_update_config,
+    )
+    .await?;
+    Ok(TuiIdleWatchStep::Run(run_report))
 }
 
 fn show_tui_self_update_settings(app: &mut App, self_update_config: &config::SelfUpdateFileConfig) {
@@ -1044,6 +1258,7 @@ fn show_tui_self_update_settings(app: &mut App, self_update_config: &config::Sel
     let lines = [
         "Self-update settings".to_owned(),
         format!("candidate_mode: {:?}", self_update_config.candidate_mode),
+        format!("auto_idle_watch: {}", self_update_config.auto_idle_watch),
         format!(
             "candidate_commands: {}",
             self_update_config.candidate_commands.len()
@@ -1063,6 +1278,15 @@ fn show_tui_self_update_settings(app: &mut App, self_update_config: &config::Sel
         format!(
             "idle_watch_interval_seconds: {}",
             self_update_config.idle_watch_interval_seconds
+        ),
+        format!("idle_min_seconds: {}", self_update_config.idle_min_seconds),
+        format!(
+            "idle_max_runs_per_window: {}",
+            self_update_config.idle_max_runs_per_window
+        ),
+        format!(
+            "require_clean_worktree: {}",
+            self_update_config.require_clean_worktree
         ),
         format!(
             "external_swe_bench: {}",
@@ -1091,6 +1315,9 @@ fn handle_self_update_settings_command(
         }
         SelfUpdateSettingsCommand::SetCommitOnAccept(enabled) => {
             self_update_config.commit_on_accept = enabled;
+        }
+        SelfUpdateSettingsCommand::SetAutoIdleWatch(enabled) => {
+            self_update_config.auto_idle_watch = enabled;
         }
         SelfUpdateSettingsCommand::SetCandidateMode(mode) => {
             if mode == config::SelfUpdateCandidateMode::Commands
@@ -1141,6 +1368,23 @@ fn handle_self_update_settings_command(
                 return;
             }
             self_update_config.idle_watch_interval_seconds = seconds;
+        }
+        SelfUpdateSettingsCommand::SetIdleMinSeconds(seconds) => {
+            if seconds == 0 {
+                app.show_notice("idle-min-seconds must be greater than 0.");
+                return;
+            }
+            self_update_config.idle_min_seconds = seconds;
+        }
+        SelfUpdateSettingsCommand::SetIdleMaxRunsPerWindow(runs) => {
+            if runs == 0 {
+                app.show_notice("idle-max-runs must be greater than 0.");
+                return;
+            }
+            self_update_config.idle_max_runs_per_window = runs;
+        }
+        SelfUpdateSettingsCommand::SetRequireCleanWorktree(enabled) => {
+            self_update_config.require_clean_worktree = enabled;
         }
         SelfUpdateSettingsCommand::SetChangelogPath(path) => {
             if path.as_os_str().is_empty() {
@@ -1664,6 +1908,12 @@ mod tests {
             ))
         );
         assert_eq!(
+            parse_tui_command("/settings self-update auto-idle on"),
+            Some(TuiCommand::SelfUpdateSettings(
+                SelfUpdateSettingsCommand::SetAutoIdleWatch(true)
+            ))
+        );
+        assert_eq!(
             parse_tui_command("/settings self-update candidate-mode commands"),
             Some(TuiCommand::SelfUpdateSettings(
                 SelfUpdateSettingsCommand::SetCandidateMode(
@@ -1681,6 +1931,24 @@ mod tests {
             parse_tui_command("/settings self-update idle-interval 10"),
             Some(TuiCommand::SelfUpdateSettings(
                 SelfUpdateSettingsCommand::SetIdleWatchIntervalSeconds(10)
+            ))
+        );
+        assert_eq!(
+            parse_tui_command("/settings self-update idle-min-seconds 30"),
+            Some(TuiCommand::SelfUpdateSettings(
+                SelfUpdateSettingsCommand::SetIdleMinSeconds(30)
+            ))
+        );
+        assert_eq!(
+            parse_tui_command("/settings self-update idle-max-runs 2"),
+            Some(TuiCommand::SelfUpdateSettings(
+                SelfUpdateSettingsCommand::SetIdleMaxRunsPerWindow(2)
+            ))
+        );
+        assert_eq!(
+            parse_tui_command("/settings self-update clean-worktree on"),
+            Some(TuiCommand::SelfUpdateSettings(
+                SelfUpdateSettingsCommand::SetRequireCleanWorktree(true)
             ))
         );
     }
