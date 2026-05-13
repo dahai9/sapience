@@ -623,10 +623,16 @@ fn handle_self_update_command(
     command: SelfUpdateCommand,
     context: SelfUpdateCommandContext<'_>,
 ) -> Result<bool> {
+    let request_log_path = context.runtime.request_log_path();
     clear_command_input(app);
     match command {
         SelfUpdateCommand::Plan => {
-            plan_tui_self_update(app, context.session, context.workspace_root)?;
+            plan_tui_self_update(
+                app,
+                context.session,
+                context.workspace_root,
+                request_log_path,
+            )?;
         }
         SelfUpdateCommand::Run => start_tui_self_update_run(
             app,
@@ -644,13 +650,19 @@ fn handle_self_update_command(
             context.active_task,
             context.next_task_id,
             context.config,
+            request_log_path,
         )?,
         SelfUpdateCommand::Status => app.show_self_update_status(),
         SelfUpdateCommand::Cancel | SelfUpdateCommand::IdleStop => {
             cancel_self_update_task(app, context.active_task);
         }
         SelfUpdateCommand::IdleCheck => {
-            run_tui_self_update_idle_check(app, context.workspace_root, context.config)?;
+            run_tui_self_update_idle_check(
+                app,
+                context.workspace_root,
+                context.config,
+                request_log_path,
+            )?;
         }
         SelfUpdateCommand::IdleWatch => start_tui_self_update_idle_watch(
             app,
@@ -659,6 +671,7 @@ fn handle_self_update_command(
             context.active_task,
             context.next_task_id,
             context.config,
+            request_log_path,
         ),
         SelfUpdateCommand::Changelog => {
             show_tui_self_update_changelog(app, context.workspace_root, context.config);
@@ -844,8 +857,9 @@ fn plan_tui_self_update(
     app: &mut App,
     session: &ModelSession,
     workspace_root: &Path,
+    request_log_path: Option<PathBuf>,
 ) -> Result<Option<UpdateProposal>> {
-    let history_text = tui_history_text(app);
+    let history_text = tui_self_update_history(app, request_log_path);
     if history_text.trim().is_empty() {
         app.show_notice("No conversation history yet. Send a prompt, then run /self-update plan.");
         return Ok(None);
@@ -893,7 +907,12 @@ fn start_tui_self_update_run(
         app.show_notice("A self-update task is already running. Use /self-update status or /self-update cancel.");
         return Ok(());
     }
-    let Some(proposal) = active_or_new_tui_self_update_proposal(app, session, workspace_root)?
+    let Some(proposal) = active_or_new_tui_self_update_proposal(
+        app,
+        session,
+        workspace_root,
+        runtime.request_log_path(),
+    )?
     else {
         return Ok(());
     };
@@ -942,12 +961,14 @@ fn start_tui_self_update_verify(
     active_self_update_task: &mut Option<TuiSelfUpdateTask>,
     next_self_update_task_id: &mut u64,
     self_update_config: &config::SelfUpdateFileConfig,
+    request_log_path: Option<PathBuf>,
 ) -> Result<()> {
     if active_self_update_task.is_some() {
         app.show_notice("A self-update task is already running. Use /self-update status or /self-update cancel.");
         return Ok(());
     }
-    let Some(proposal) = active_or_new_tui_self_update_proposal(app, session, workspace_root)?
+    let Some(proposal) =
+        active_or_new_tui_self_update_proposal(app, session, workspace_root, request_log_path)?
     else {
         return Ok(());
     };
@@ -999,8 +1020,9 @@ fn run_tui_self_update_idle_check(
     app: &mut App,
     workspace_root: &Path,
     self_update_config: &config::SelfUpdateFileConfig,
+    request_log_path: Option<PathBuf>,
 ) -> Result<()> {
-    let history_text = tui_history_text(app);
+    let history_text = tui_self_update_history(app, request_log_path);
     if history_text.trim().is_empty() {
         app.show_notice(
             "No conversation history yet. Send a prompt, then run /self-update idle-check.",
@@ -1025,6 +1047,7 @@ fn start_tui_self_update_idle_watch(
     active_self_update_task: &mut Option<TuiSelfUpdateTask>,
     next_self_update_task_id: &mut u64,
     self_update_config: &config::SelfUpdateFileConfig,
+    request_log_path: Option<PathBuf>,
 ) {
     if active_self_update_task.is_some() {
         app.show_notice(
@@ -1032,7 +1055,7 @@ fn start_tui_self_update_idle_watch(
         );
         return;
     }
-    let history_text = tui_history_text(app);
+    let history_text = tui_self_update_history(app, request_log_path);
     if history_text.trim().is_empty() {
         app.show_notice(
             "No conversation history yet. Send a prompt, then run /self-update idle-watch.",
@@ -1140,6 +1163,7 @@ fn maybe_start_tui_auto_idle_watch(
         active_self_update_task,
         next_self_update_task_id,
         self_update_config,
+        runtime.request_log_path(),
     );
 }
 
@@ -1678,13 +1702,14 @@ fn active_or_new_tui_self_update_proposal(
     app: &mut App,
     session: &ModelSession,
     workspace_root: &Path,
+    request_log_path: Option<PathBuf>,
 ) -> Result<Option<UpdateProposal>> {
     if let Some(proposal) = app.self_update.proposal.clone() {
         session.set_goal_plan(Some(proposal.goal_plan.clone()))?;
         session.set_self_update_prompt(Some(proposal.implementation_prompt.clone()))?;
         return Ok(Some(proposal));
     }
-    plan_tui_self_update(app, session, workspace_root)
+    plan_tui_self_update(app, session, workspace_root, request_log_path)
 }
 
 async fn run_tui_self_update_for_proposal(
@@ -1836,6 +1861,10 @@ fn tui_history_text(app: &App) -> String {
     lines.join("\n")
 }
 
+fn tui_self_update_history(app: &App, request_log_path: Option<PathBuf>) -> String {
+    enrich_tui_history_with_request_log(request_log_path, tui_history_text(app))
+}
+
 fn compact_history_content(content: &str) -> String {
     content
         .lines()
@@ -1844,6 +1873,58 @@ fn compact_history_content(content: &str) -> String {
         .take(6)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn enrich_tui_history_with_request_log(
+    request_log_path: Option<PathBuf>,
+    history_text: String,
+) -> String {
+    let Some(request_log_path) = request_log_path else {
+        return history_text;
+    };
+    let Ok(request_log_text) = fs::read_to_string(&request_log_path) else {
+        return history_text;
+    };
+
+    let mut extracted_lines = Vec::new();
+    for entry in request_log_text.split("\n\n") {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(messages) = value
+            .get("messages")
+            .and_then(|messages| messages.as_array())
+        else {
+            continue;
+        };
+        for message in messages {
+            let Some(content) = message.get("content").and_then(|content| content.as_str()) else {
+                continue;
+            };
+            extracted_lines.extend(
+                content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    }
+
+    if extracted_lines.is_empty() {
+        return history_text;
+    }
+
+    let mut combined = history_text;
+    if !combined.trim().is_empty() {
+        combined.push('\n');
+    }
+    combined.push_str(&extracted_lines.join("\n"));
+    combined
 }
 
 fn cancel_active_turn(app: &mut App, active_forwarder: &mut Option<TurnForwarder>) {
@@ -1921,11 +2002,14 @@ fn install_panic_hook() {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::{
         ChatMessage, MessageRole, SelfUpdateCommand, SelfUpdateSettingsCommand, TuiCommand,
-        TuiIdleWatchState, compact_history_content, next_tui_idle_watch_tick, parse_tui_command,
-        record_tui_idle_watch_update_started, run_tui_idle_proposal_tick,
-        self_update_policy_from_config, should_auto_start_tui_idle_watch, tui_history_text,
+        TuiIdleWatchState, compact_history_content, enrich_tui_history_with_request_log,
+        next_tui_idle_watch_tick, parse_tui_command, record_tui_idle_watch_update_started,
+        run_tui_idle_proposal_tick, self_update_policy_from_config,
+        should_auto_start_tui_idle_watch, tui_history_text,
     };
     use sapience_runtime::self_update::IdleSelfUpdateTickStatus;
     use tempfile::tempdir;
@@ -2275,5 +2359,29 @@ mod tests {
             &disabled_config,
             false
         ));
+    }
+
+    #[test]
+    fn tui_history_can_include_request_log_messages() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let request_log = tempdir.path().join("requests.jsonl");
+        fs::write(
+            &request_log,
+            serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "tool failed in sandbox"},
+                    {"role": "assistant", "content": "please inspect history"}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("request log should be written");
+
+        let history =
+            enrich_tui_history_with_request_log(Some(request_log), "manual tui note".to_owned());
+
+        assert!(history.contains("manual tui note"));
+        assert!(history.contains("tool failed in sandbox"));
+        assert!(history.contains("please inspect history"));
     }
 }
